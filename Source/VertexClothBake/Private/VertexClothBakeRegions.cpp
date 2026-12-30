@@ -7,7 +7,6 @@
 #include "Editor.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
-#include "LevelEditorViewport.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "Rendering/SkeletalMeshLODModel.h"
@@ -110,13 +109,7 @@ bool FVertexClothBakeRegionView::Build(const UVertexClothBakeAsset& Asset)
 	TArray<VertexClothBake::FChain> Chains; TArray<int32> Chain; FString Error; const FName Keep = Marked;
 	if (!VertexClothBake::FindChains(Asset, Chains, Chain, Error)) { Close(); FVertexClothBakeJob::Notify(Error, false); return false; }
 	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr; if (!World) { return false; }
-	const bool bDirty = World->GetOutermost()->IsDirty(); FVector Where = FVector::ZeroVector; FRotator Turn = FRotator::ZeroRotator;
-	if (IsOpen(&Asset)) { Where = Actor->GetActorLocation(); Turn = Actor->GetActorRotation(); }
-	else if (GCurrentLevelEditingViewportClient)
-	{
-		const FRotator Look(0.f, GCurrentLevelEditingViewportClient->GetViewRotation().Yaw, 0.f); Turn.Yaw = Look.Yaw + 90.f;
-		Where = GCurrentLevelEditingViewportClient->GetViewLocation() + Look.Vector() * 350.f - FVector(0.f, 0.f, 100.f); if (FVertexClothBakeJob::Get().HasPreview()) { Where += FRotationMatrix(Look).GetUnitAxis(EAxis::Y) * 150.f; }
-	}
+	const bool bDirty = World->GetOutermost()->IsDirty(), bNew = !IsOpen(&Asset); const FTransform Place = bNew ? FVertexClothBakeJob::Get().Beside() : Actor->GetActorTransform();
 	Close(); Marked = Keep;
 	FActorSpawnParameters Params; Params.ObjectFlags = RF_Transient; Params.bTemporaryEditorActor = true; Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	AActor* New = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, Params); if (!New) { return false; }
@@ -147,6 +140,7 @@ bool FVertexClothBakeRegionView::Build(const UVertexClothBakeAsset& Asset)
 		FLinearColor Color = K == Last ? FLinearColor(1.f, .75f, 0.f) : K == 0 ? FLinearColor(.05f, .05f, .06f) : K == 1 ? FLinearColor(.6f, .6f, .6f) : Asset.Regions[K - 2].Color; if (!Marked.IsNone() && K != Last) { Color = FMath::Lerp(FLinearColor(.12f, .12f, .12f), Color, .15f); }
 		UMaterialInstanceDynamic* Paint = UMaterialInstanceDynamic::Create(Base, Cloth); Paint->SetVectorParameterValue(TEXT("Color"), Color); Cloth->SetMaterial(K, Paint);
 	}
-	New->SetActorLocationAndRotation(Where, Turn); World->GetOutermost()->SetDirtyFlag(bDirty); Actor = New; Owner = &Asset; GEditor->RedrawLevelEditingViewports();
+	New->SetActorTransform(Place); const bool bBoth = FVertexClothBakeJob::Get().HasPreview(); if (bNew) { FVertexClothBakeJob::LookAtStage(Place, bBoth ? -150.f : 0.f, bBoth ? 220.f : 150.f, FVertexClothBakeJob::TopOf(Asset.CharacterMesh)); }
+	World->GetOutermost()->SetDirtyFlag(bDirty); Actor = New; Owner = &Asset; GEditor->RedrawLevelEditingViewports();
 	return true;
 }

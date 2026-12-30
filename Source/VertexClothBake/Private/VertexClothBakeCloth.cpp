@@ -8,7 +8,7 @@
 #include "Rendering/SkeletalMeshModel.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 
-bool UVertexClothBakeCloth::Setup(USkeletalMesh* Garment, const FString& File, USkeletalMeshComponent* InBody, float InLength, FString& OutError)
+bool UVertexClothBakeCloth::Setup(USkeletalMesh* Garment, const FString& File, USkeletalMeshComponent* InBody, float InLength, FString& OutError, float InStart)
 {
 	const FSkeletalMeshModel* Model = Garment->GetImportedModel(); TArray<uint8> Bytes; int32 Head[4] = { 0, 0, 0, 0 };
 	if (!Model || !Model->LODModels.Num() || !FFileHelper::LoadFileToArray(Bytes, *File) || Bytes.Num() < int32(sizeof(Head))) { OutError = TEXT("读不到顶点布料文件：") + File; return false; }
@@ -45,7 +45,7 @@ bool UVertexClothBakeCloth::Setup(USkeletalMesh* Garment, const FString& File, U
 		CreateMeshSection(K, P, Part.Triangles, None, Part.UV[0], Part.UV[1], Part.UV[2], Part.UV[3], Part.Colors, NoTangents, false);
 		if (Garment->Materials.IsValidIndex(Material[K])) { SetMaterial(K, Garment->Materials[Material[K]].MaterialInterface); }
 	}
-	Body = InBody; Length = InLength; Body->OnBoneTransformsFinalized.AddDynamic(this, &UVertexClothBakeCloth::FollowBody); FollowBody();
+	Body = InBody; Start = InStart; Length = InLength; Body->OnBoneTransformsFinalized.AddDynamic(this, &UVertexClothBakeCloth::FollowBody); FollowBody();
 	return true;
 }
 
@@ -67,7 +67,7 @@ void UVertexClothBakeCloth::Smooth(const TArray<FVector>& P, TArray<FVector>& Ou
 void UVertexClothBakeCloth::FollowBody()
 {
 	if (!Body.IsValid() || Points.Num() == 0) { return; }
-	const float At = FMath::Clamp(Body->GetPosition() / FMath::Max(Length, KINDA_SMALL_NUMBER), 0.f, 1.f) * (Keys - 1);
+	const float At = FMath::Clamp((Body->GetPosition() - Start) / FMath::Max(Length, KINDA_SMALL_NUMBER), 0.f, 1.f) * (Keys - 1);
 	if (FMath::IsNearlyEqual(At, Shown, 1.e-5f)) { return; }
 	Shown = At; const int32 K = FMath::Min(FMath::FloorToInt(At), Keys - 2); const float T = At - K; Now.SetNumUninitialized(Verts);
 	for (int32 I = 0; I < Verts; ++I) { Now[I] = FMath::Lerp(Points[K * Verts + I], Points[(K + 1) * Verts + I], T); }
@@ -78,6 +78,13 @@ void UVertexClothBakeCloth::FollowBody()
 		for (int32 I = Part.First; I < Part.First + Num; ++I) { const FQuat Q = FQuat::FindBetweenNormals(RestSmooth[I], Normal[I]); N.Add(Q.RotateVector(RestNormal[I])); X.Add(FProcMeshTangent(Q.RotateVector(RestTangent[I]), Flip[I])); }
 		UpdateMeshSection(S, P, N, Part.UV[0], Part.UV[1], Part.UV[2], Part.UV[3], Part.Colors, X);
 	}
+}
+
+float UVertexClothBakeCloth::DistanceTo(const UVertexClothBakeCloth& Other) const
+{
+	if (Now.Num() != Verts || Other.Now.Num() != Verts) { return -1.f; }
+	double Sum = 0.; int32 Num = 0; for (int32 I = 0; I < Verts; ++I) { if (Moving[I] > .5f || Other.Moving[I] > .5f) { Sum += FVector::Dist(Now[I], Other.Now[I]); ++Num; } }
+	return Num ? float(Sum / Num) : -1.f;
 }
 
 float UVertexClothBakeCloth::DistanceTo(USkeletalMeshComponent* Garment) const

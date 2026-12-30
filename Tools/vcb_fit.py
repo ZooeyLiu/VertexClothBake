@@ -91,12 +91,13 @@ def cross(a, b): return np.stack([a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1],
 
 def solve(rig, f, Y, mass, R, smooth=0.0, nb=None, body=None, iters=40):
     rig.frame(f); A = len(rig.active); par = rig.parent[rig.active]; root = np.sqrt(mass); ms = (mass[body[1]] * body[2]).sum(1) if body is not None else None
+    if body is not None and len(body) > 4: ms = ms * body[4]
 
     def cost(R):
         """-> cost, and everything the next step needs of this pose."""
         X, st = rig.skin(R); e = Y - X; a = log(R @ np.swapaxes(rig.Rrest, 1, 2)); b = gap = nr = None; c = mass @ (e ** 2).sum(1) + PRIOR * (a ** 2).sum()
         if nb is not None: b = log(R @ np.swapaxes(nb, 1, 2)); c += (np.reshape(smooth, (-1, 1)) * b ** 2).sum() if np.ndim(smooth) else smooth * (b ** 2).sum()
-        if body is not None: q, I, w, cl = body; d, nr = q(np.einsum("sk,ska->sa", w, X[I])); gap = np.maximum(0, cl - d); c += CONTACT * (ms * gap * gap).sum()
+        if body is not None: q, I, w, cl = body[:4]; d, nr = q(np.einsum("sk,ska->sa", w, X[I])); gap = np.maximum(0, cl - d); c += CONTACT * (ms * gap * gap).sum()
         return c, (e, st, a, b, gap, nr)
     c0, now = cost(R); lam = 1e-6
     for it in range(iters):
@@ -148,8 +149,8 @@ def _run(a):
     """One piece of work in a helper program. What all pieces of a solve share is read from a file, once per solve."""
     shared, fn, x = a
     if W.get("file") != shared:
-        with open(shared, "rb") as h: rig, Y, mass, body = pickle.load(h)
-        W.clear(); W.update(file=shared, rig=rig, Y=Y, mass=mass, body=body, bq={})
+        with open(shared, "rb") as h: rig, Y, mass, body, side = pickle.load(h)
+        W.clear(); W.update(file=shared, rig=rig, Y=Y, mass=mass, body=body, side=side, bq={})
     return fn(x)
 
 
@@ -186,8 +187,17 @@ def _query(f):
 
         def q(X, mesh=mesh):
             n = len(X); d, m = wp.zeros(n, dtype=float, device="cpu"), wp.zeros(n, dtype=wp.vec3, device="cpu"); wp.launch(near, dim=n, inputs=[mesh.id, wp.array(X, dtype=wp.vec3, device="cpu"), d, m], device="cpu"); return d.numpy().astype(float), m.numpy().astype(float)
-        W["bq"][f] = (q, I, w, cl)
+        W["bq"][f] = (q, I, w, cl) if W.get("side") is None else _sided(f, q, I, w, cl, *W["side"])
     return W["bq"][f]
+
+
+def _sided(f, q, I, w, cl, I2, w2, at, out, gain):
+    """The contact of the solve, and samples that have to stay on their side of the limb: in front of the plane (at, out) of this key."""
+    n, a, o = len(I), at[f].astype(float), out[f].astype(float); on = np.abs(o).sum(1) > 0
+
+    def both(X):
+        d, m = q(X[:n]); e = np.where(on, ((X[n:] - a) * o).sum(1), 9.0); return np.r_[d, e], np.r_[m, o]
+    return both, np.r_[I, I2], np.r_[w, w2], cl, np.r_[np.ones(n), gain[f]]
 
 
 def _alone(f): g = W["rig"]; r, c = solve(g, f, W["Y"][f], W["mass"], patch_start(g, f, W["Y"][f], W["mass"]), iters=60); return f, r, c
@@ -225,16 +235,16 @@ def calm(R, body, rate, loop, most=.133, least=.02, still=.15, own=1.0):
     P = mean(np.full((K, M), .08 * rate)); turn = np.arccos(np.clip((np.einsum("kbxy,kbxy->kb", P[b], P[a]) - 1) / 2, -1, 1)) / gap[:, None]; return mean((least + (most - least) / (1 + v[:, None] / still) / (1 + (turn / own) ** 2)) * rate)
 
 
-def fit(job, cloth, world, Y, body, loop, tick, start=None, active=None, sweeps=(5, 2, 1, 1, 1)):
+def fit(job, cloth, world, Y, body, loop, tick, start=None, active=None, sweeps=(5, 2, 1, 1, 1), sides=None):
     """world: garment bones [K, J, 10] at the keys, Y: points [K, V, 3], body: character points [K, B, 3], all UE space. A loop is given without its repeated last key.
-    start: rotations of an earlier solve, only refined. -> rotations [K, active, 3, 3], rig"""
+    start: rotations of an earlier solve, only refined. sides: see worn(). -> rotations [K, active, 3, 3], rig"""
     g = job.garment; F = len(Y); rig = Rig(g, world, job.loose, cloth.moving, cloth.use, active); v = rig.v; a = area(g.p, g.tri); mass = a[v] / a[v].sum(); loc = -np.ones(len(g.p), int); loc[v] = np.arange(len(v))
     I = np.repeat(np.arange(len(v))[:, None], 3, 1); w = np.tile([1.0, 0, 0], (len(v), 1)); ft = loc[g.tri]; ft = ft[(ft >= 0).all(1)]; I = np.r_[I, ft]; w = np.r_[w, np.full((len(ft), 3), 1 / 3)]; t = cloth.bsel[cloth.bt]; sel = cloth.bsel; mp_ = -np.ones(len(job.body.p), int); mp_[sel] = np.arange(len(sel))
     query = (body[:, sel].astype(np.float32), mp_[t][:, ::-1], I, w, job.set["clearance"])        # mirrored space: the triangles turn round so that they still point outwards
     R = np.zeros((F,) + rig.Rrest.shape); C = np.zeros(F); P = Helpers.get(); n = P.split; A = cloth.areas; sweeps = [(A.bones("smooth", job.set["smooth"])[rig.active] if A.has("smooth") else job.set["smooth"]) * x for x in sweeps]          # an area can have its own, bone by bone
     steps = F * (5 if start is None else 0) + F * len(sweeps); done = 0
     P.solves += 1; shared = os.path.join(job.path, "solve_%03d.tmp" % P.solves)
-    with open(shared, "wb") as h: pickle.dump((rig, Y[:, v], mass, query), h, pickle.HIGHEST_PROTOCOL)
+    with open(shared, "wb") as h: pickle.dump((rig, Y[:, v], mass, query, None if sides is None else sides(loc)), h, pickle.HIGHEST_PROTOCOL)
     each = lambda fn, work: P.each(shared, fn, work, lambda: tick(done / steps))
     try:
         if start is not None: R[:] = start
@@ -258,3 +268,51 @@ def fit(job, cloth, world, Y, body, loop, tick, start=None, active=None, sweeps=
     finally: os.remove(shared)
     assert np.abs(R @ np.swapaxes(R, -1, -2) - np.eye(3)).max() < 1e-9, "rotations are not pure"
     return R, rig
+
+
+REACH, GAIN, ROOM, TRUST, CHECK = 5.0, 4.0, (1.0, 4.0), (2.0, 6.0), 0.0
+
+
+def worn(job, cloth, world, Y, body, loop, rate, tick, R, active, reach=REACH, gain=GAIN, room=ROOM, trust=TRUST, check=CHECK, sweeps=(6, 6, 6)):
+    """Last step for sleeves and trouser legs: only their bones, everything else stays exactly as it was solved. Bones are few and miss the cloth by a centimetre or two, enough for the arm to come through.
+    The cloth itself is on the right side of the limb: every point (and four places on every face) that is close to the limb it is worn on remembers there the nearest place on the skin and the way out, and the bones have to keep it in front of that.
+    That holds less and less towards `reach` (cm), and where the cloth is squeezed between the limb and another part of the body (room: cm to that part): there is no space to push it to.
+    Where the cloth itself goes through the limb (trust: cm from there) it does not know the right side, and the bones stay as they were solved.
+    Last check: for as long as more edges of a sleeve go through the body than before, it goes back to how it was, softly.
+    world: garment bones as solved [K, J, 10], R: rotations of the active bones. -> R with new rotations of the bones of the sleeves, or R itself if there are none."""
+    import warp as wp
+    from vcb_check import beside, hits, near
+    from vcb_weld import edge_counts
+    g = job.garment; pl = np.where(cloth.moving, cloth.limb[cloth.node], -1); own = np.array([g.W[pl >= 0][:, j].sum() > .5 * g.W[cloth.moving][:, j].sum() for j in active], bool)
+    other = cloth.moving & (pl < 0)
+    for j in active[g.W[other][:, active].sum(0) > 0] if other.any() else ():     # a bone that also carries other cloth, or has such a bone below it, stays as it is
+        while j >= 0: own &= active != j; j = g.parent[j]
+    if not own.any(): return R
+    F = len(Y); f = g.tri[(pl[g.tri] >= 0).all(1)]; v = np.where(pl >= 0)[0]; pts = np.r_[np.repeat(v[:, None], 3, 1), np.repeat(f, 4, 0)]; w = np.r_[np.tile([1., 0, 0], (len(v), 1)), np.tile([[1 / 3] * 3, [.5, .5, 0], [0, .5, .5], [.5, 0, .5]], (len(f), 1))]
+    limb = pl[pts[:, 0]]; at, out, hard = np.zeros((F, len(pts), 3), np.float32), np.zeros((F, len(pts), 3), np.float32), np.zeros((F, len(pts)), np.float32); bl = cloth.body_limb; bt = cloth.bsel[cloth.bt][:, ::-1]; wa = lambda x: wp.array(x, dtype=wp.vec3, device="cpu"); ti = lambda x: wp.array(x.reshape(-1).astype(np.int32), dtype=wp.int32, device="cpu")
+    E, _ = edge_counts(f); sure = np.ones((F, len(pts)), np.float32)
+    for k in range(F):
+        S = np.einsum("sk,ska->sa", w, Y[k][pts]); whole = wp.Mesh(points=wa(body[k]), indices=ti(bt), support_winding_number=True); d, m = wp.zeros(len(S), dtype=float, device="cpu"), wp.zeros(len(S), dtype=wp.vec3, device="cpu"); wp.launch(near, dim=len(S), inputs=[whole.id, wa(S), d, m], device="cpu"); inside = d.numpy() < 0
+        for l in np.unique(limb):
+            i = np.where(limb == l)[0]; lt = bt[(bl[bt] == l).all(1)]
+            if not len(lt): continue
+            skin = wp.Mesh(points=wa(body[k]), indices=ti(lt)); a, b = wp.zeros(len(i), dtype=int, device="cpu"), wp.zeros(len(i), dtype=wp.vec3, device="cpu"); wp.launch(beside, dim=len(i), inputs=[skin.id, wa(S[i]), a, b], device="cpu")
+            p = np.einsum("sk,ska->sa", b.numpy(), body[k][lt[a.numpy()]]); e = S[i] - p; h = np.linalg.norm(e, axis=1); q = (h < reach) & (h > 1e-3) & ~(inside[i] & (h > 1.5)); at[k, i[q]] = p[q]; out[k, i[q]] = e[q] / h[q, None] * np.where(inside[i[q]], -1, 1)[:, None]; hard[k, i[q]] = gain * np.clip((reach - h[q]) / (.4 * reach), 0, 1)
+            q = np.where((pl[E] == l).all(1))[0]; q = q[hits(body[k].astype(np.float32), lt, Y[k].astype(np.float32), E[q], 0) > 0]
+            if trust and len(q): c = Y[k][E[q]].mean(1); sure[k, i] = np.clip((np.linalg.norm(S[i][:, None] - c[None], axis=2).min(1) - trust[0]) / (trust[1] - trust[0]), 0, 1)
+            ot = bt[(bl[bt] != l).all(1)]
+            if room and len(ot): rest = wp.Mesh(points=wa(body[k]), indices=ti(ot)); wp.launch(beside, dim=len(i), inputs=[rest.id, wa(S[i]), a, b], device="cpu"); far = np.linalg.norm(np.einsum("sk,ska->sa", b.numpy(), body[k][ot[a.numpy()]]) - S[i], axis=1); hard[k, i] *= np.clip((far - room[0]) / (room[1] - room[0]), 0, 1)
+    def even(x, sec=.05):                                                    # mean over the neighbouring keys, nothing goes on and off from key to key
+        n = max(1, round(3 * sec * rate)); t = np.exp(-np.arange(-n, n + 1) ** 2 / (2 * (sec * rate) ** 2)); i = np.arange(F)[:, None] + np.arange(-n, n + 1); return np.tensordot(t / t.sum(), x[i % F if loop else np.clip(i, 0, F - 1)], (0, 1))
+    hard *= np.minimum(sure, even(sure))
+
+    def sides(loc): ok = (loc[pts] >= 0).all(1); return loc[pts][ok], w[ok], at[:, ok], out[:, ok], hard[:, ok]
+    old = R[:, own]; new, rig = fit(job, cloth, world, Y, body, loop, tick, start=old, active=active[own], sweeps=sweeps, sides=sides); of = np.array([np.bincount(pl[pl >= 0], g.W[pl >= 0, j]).argmax() for j in active[own]])
+    for l in np.unique(of):
+        e = E[(pl[E] == l).all(1)]; bad = np.zeros((2, F))
+        for k in range(F):
+            X = g.skin(world[k:k + 1])[0]; rig.frame(k)
+            for h, q in enumerate((old, new)): X[rig.v] = rig.skin(q[k])[0]; bad[h, k] = (hits(body[k].astype(np.float32), bt, X.astype(np.float32), e, 0) > 0).sum()
+        w = even((even(bad[1], .1) <= even(bad[0], .1) * (1 + check)).astype(float), .1); print("WORN", job.body.bones[l], "edges through the body %.1f -> %.1f, new kept for %.0f %% of the time" % (bad[0].mean(), bad[1].mean(), w.mean() * 100), flush=True); b = of == l
+        new[:, b] = ortho(exp(w[:, None, None] * log(new[:, b] @ np.swapaxes(old[:, b], -1, -2))) @ old[:, b])
+    R = R.copy(); R[:, own] = new; return R

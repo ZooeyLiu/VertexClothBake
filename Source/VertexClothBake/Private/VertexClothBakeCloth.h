@@ -16,10 +16,11 @@ class UVertexClothBakeCloth : public UProceduralMeshComponent
 
 public:
 	/** Garment supplies triangles, UVs and materials, File the points. */
-	bool Setup(USkeletalMesh* Garment, const FString& File, USkeletalMeshComponent* InBody, float InLength, FString& OutError);
+	bool Setup(USkeletalMesh* Garment, const FString& File, USkeletalMeshComponent* InBody, float InLength, FString& OutError, float InStart = 0.f);
 
 	/** Mean distance in cm between these points and the bone-driven garment, over the points the simulation decides. -1 when it cannot be measured. */
 	float DistanceTo(USkeletalMeshComponent* Garment) const;
+	float DistanceTo(const UVertexClothBakeCloth& Other) const;
 
 	UFUNCTION()
 	void FollowBody();
@@ -29,7 +30,7 @@ private:
 	void Smooth(const TArray<FVector>& P, TArray<FVector>& Out) const;
 
 	TWeakObjectPtr<USkeletalMeshComponent> Body;
-	float Length = 0.f, Shown = -1.f;
+	float Start = 0.f, Length = 0.f, Shown = -1.f;              // the points cover the playback time from Start to Start + Length
 	int32 Keys = 0, Verts = 0;
 	TArray<FPart> Parts;
 	TArray<FVector> Points, Now, RestNormal, RestTangent, RestSmooth;

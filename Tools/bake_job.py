@@ -57,7 +57,7 @@ def run(path, st):
     import warp as wp
     wp.config.quiet = True; wp.init(); gpu = wp.is_cuda_available()
     if gpu: wp.set_device("cuda:0")
-    import vcb_check, vcb_fit, vcb_sim
+    import vcb_check, vcb_fit, vcb_round, vcb_sim
     from vcb_io import BakeError, Clip, Job, compose, matq, matrix, to_sim, to_ue, outward
     wp.load_module(vcb_check, device="cpu"); st.stage("读取网格体", .01, .02); job = Job(path); notes = list(job.notes)
     if not gpu: notes.append("没有找到 NVIDIA 显卡，用 CPU 计算，会慢很多。")
@@ -86,6 +86,7 @@ def run(path, st):
         a, b = .02 + .68 * k / n, .02 + .68 * (k + 1) / n; tag = "%s（%d/%d）" % (name, k + 1, n)
         try:
             st.stage(tag + "：准备动作", a, a + .1 * (b - a)); clip = Clip(job, k); st.stage(tag + "：模拟布料", a + .1 * (b - a), b); g, sim = vcb_sim.simulate(job, cloth, clip, st.tick)
+            if job.set.get("round", True): st.stage(tag + "：检查袖子", b, b); g, sim["again"] = vcb_round.again(job, cloth, clip, g, st.tick)
             todo.append({"k": k, "name": name, "clip": clip, "sim": sim, "Y": clip.pick(g, cloth.moving), "m": clip.keys - 1 if clip.loop else clip.keys})
         except BakeError as x: clips[k] = {"name": name, "error": str(x)}; print("CLIP FAILED", name, x, flush=True); told()
     info = {"optimised": False}
@@ -102,8 +103,11 @@ def run(path, st):
         info = {"optimised": True, "points": len(new), "vertices": len(raw), "before_cm": [round(x, 2) for x in first]}; st.data["weights"] = {"file": "weights.bin", "count": len(raw)}
         if len(names) == 1: notes.append("新权重只照着 1 个动作算。要给多个动作共用同一件衣服，请把它们放进同一次烘焙。")
     for i, d in enumerate(todo):
+        if job.set.get("worn", True):                                        # last, so that it cannot change the other bones or the weights
+            st.stage(d["name"] + "：袖子贴合手臂", .97 + .02 * i / len(todo), .97 + .02 * (i + .8) / len(todo)); t1 = time.time(); m, clip = d["m"], d["clip"]
+            d["R"] = vcb_fit.worn(job, cloth, d["world"][:m], to_ue(d["Y"][:m]), to_ue(clip.body_keys[:m]), clip.loop, clip.rate, st.tick, d["R"], d["rig"].active); d["fit_s"] += time.time() - t1; d["local"], d["world"] = pose(d, d["R"], d["rig"])
         if job.set.get("calm", True): d["R"] = vcb_fit.calm(d["R"], d["clip"].body_keys[:d["m"]], d["clip"].rate, d["clip"].loop); d["local"], d["world"] = pose(d, d["R"], d["rig"])
-        k, clip, Yk = d["k"], d["clip"], d["Y"]; st.stage(d["name"] + "：检查结果", .97 + .02 * i / len(todo), .97 + .02 * (i + 1) / len(todo)); bones = to_sim(job.garment.skin(d["world"])); skinned = clip.garm_keys; e, e0 = gap(bones, Yk), gap(skinned, Yk); ms = lambda x: vcb_check.measure(x, clip.body_keys, tri, job.garment.tri, cloth.moving, skinned, clip.loop, clip.rate)
+        k, clip, Yk = d["k"], d["clip"], d["Y"]; st.stage(d["name"] + "：检查结果", .97 + .02 * (i + .8) / len(todo), .97 + .02 * (i + 1) / len(todo)); bones = to_sim(job.garment.skin(d["world"])); skinned = clip.garm_keys; e, e0 = gap(bones, Yk), gap(skinned, Yk); ms = lambda x: vcb_check.measure(x, clip.body_keys, tri, job.garment.tri, cloth.moving, skinned, clip.loop, clip.rate)
         loose = job.free[cloth.moving] >= .75; part = lambda q: round(float(np.sqrt((e[:, q] ** 2 @ am[q]).mean() / am[q].sum())), 2) if q.any() else 0.0
         r = {"name": d["name"], "keys": clip.keys, "rate": clip.rate, "loop": clip.loop, "notes": clip.notes, "moving_points": int(cloth.moving.sum()), "solved_bones": len(d["rig"].active), "bone_names": [job.garment.bones[x] for x in d["rig"].active], "sim": d["sim"], "fit_seconds": round(d["fit_s"], 1),
              "error_rms_cm": round(rms(e), 2), "error_p95_cm": round(float(np.percentile(e, 95)), 2), "error_max_cm": round(float(e.max()), 1), "error_worst_key": int(e.mean(1).argmax()), "skinning_rms_cm": round(rms(e0), 2), "error_loose_cm": part(loose), "error_half_cm": part(~loose), "round_gap_cm": round(clip.round_gap, 1), "rest_cloth_edges": rest_edges, "optimised": info["optimised"],

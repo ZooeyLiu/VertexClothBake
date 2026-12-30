@@ -125,7 +125,28 @@ namespace
 
 	float KeyTime(const UAnimSequence* Anim, int32 Key, int32 Keys) { return Anim->SequenceLength * Key / FMath::Max(1, Keys - 1); }
 
-	FString DefaultName(const UAnimSequence* Anim, const USkeletalMesh* Garment) { return FString::Printf(TEXT("%s_%s_VBaked"), *Anim->GetName(), *Garment->GetName()); }
+	/** A name that is still free. The engine alone would count up a number at the end (JZ8_05 -> JZ8_06), and that is the name of another action. */
+	void FreeName(const FString& Wanted, FString& OutPackage, FString& OutAsset)
+	{
+		IAssetTools& Tools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get(); const FString Short = FPackageName::GetLongPackageAssetName(Wanted);
+		for (int32 I = 1; I < 1000; ++I)
+		{
+			const FString End = I > 1 ? FString::Printf(TEXT("_bake%d"), I) : FString(); Tools.CreateUniqueAssetName(Wanted + End, TEXT(""), OutPackage, OutAsset);
+			if (OutAsset == Short + End) { return; }
+		}
+	}
+}
+
+FString VertexClothBake::MakeOutputName(const UVertexClothBakeAsset& Asset, int32 Row)
+{
+	const bool bGarment = Row == INDEX_NONE; const int32 Num = Asset.Clips.Num(), Index = bGarment ? 0 : Row; if (!Asset.Clips.IsValidIndex(Index)) { return FString(); }
+	const FVertexClothBakeClip& Clip = Asset.Clips[Index]; if (!bGarment && !Clip.OutputName.IsEmpty()) { return Clip.OutputName; }
+	FString Prefix = Asset.NamePrefix.TrimStartAndEnd(), Suffix = Asset.NameSuffix.TrimStartAndEnd(); while (Prefix.RemoveFromEnd(TEXT("_"))) {} while (Suffix.RemoveFromStart(TEXT("_"))) {}
+	TArray<FString> Parts = { Prefix, bGarment && Asset.GarmentMesh ? Asset.GarmentMesh->GetName() : FString(), !Asset.bNameFromAnimation ? Suffix : Clip.Animation ? Clip.Animation->GetName() : FString() };
+	Parts.RemoveAll([](const FString& P) { return P.IsEmpty(); });
+	if (Num > 1 && Parts.Num() && bGarment) { Parts.Add(FString::Printf(TEXT("%dAnims"), Num)); }
+	else if (Num > 1 && Parts.Num() && !Asset.bNameFromAnimation) { Parts.Add(FString::Printf(TEXT("%02d"), Row + 1)); }
+	return FString::Join(Parts, TEXT("_"));
 }
 
 bool VertexClothBake::LoadJson(const FString& File, TSharedPtr<FJsonObject>& Out)
@@ -134,7 +155,50 @@ bool VertexClothBake::LoadJson(const FString& File, TSharedPtr<FJsonObject>& Out
 	return FFileHelper::LoadFileToString(Text, *File, FFileHelper::EHashOptions::None, FILEREAD_AllowWrite) && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Out) && Out.IsValid();
 }
 
-bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString& JobDir, FString& OutError)
+void VertexClothBake::CompareTrials(const FString& Before, const FString& Now, FString& OutLabel, FString& OutText)
+{
+	struct FRow { FString Label, Text, Value; };
+	struct FKey { const TCHAR* Key; const TCHAR* Label; const TCHAR* Text; float Scale; };
+	static const FKey Keys[] = { { TEXT("fixed_below"), TEXT("Fixed %"), TEXT("固定程度 %"), 100.f }, { TEXT("slack"), TEXT("Slack"), TEXT("松动范围"), 1.f }, { TEXT("hold"), TEXT("Hold"), TEXT("牵引强度"), 1.f }, { TEXT("floating"), TEXT("Ribbon sim"), TEXT("模拟飘带等独立布片"), 1.f }, { TEXT("density"), TEXT("Weight"), TEXT("布料重量"), 1.f },
+		{ TEXT("stretch"), TEXT("Stretch"), TEXT("拉伸硬度"), 1.f }, { TEXT("bend"), TEXT("Bend"), TEXT("弯曲硬度"), 1.f }, { TEXT("damping"), TEXT("Damping"), TEXT("布料阻尼"), 1.f }, { TEXT("drag"), TEXT("Drag"), TEXT("空气阻力"), 1.f }, { TEXT("friction"), TEXT("Friction"), TEXT("摩擦"), 1.f }, { TEXT("margin"), TEXT("Thickness"), TEXT("碰撞厚度"), 1.f },
+		{ TEXT("air_flow"), TEXT("Wind"), TEXT("气流"), 1.f }, { TEXT("quality"), TEXT("Quality"), TEXT("精度"), 1.f }, { TEXT("float_root"), TEXT("Loose 1 %"), TEXT("第一节放松 %"), 100.f }, { TEXT("float_next"), TEXT("Loose 2 %"), TEXT("第二节放松 %"), 100.f }, { TEXT("fixed_bones"), TEXT("Fixed bones"), TEXT("强制跟随身体的骨骼"), 1.f }, { TEXT("free_bones"), TEXT("Free bones"), TEXT("强制自由的骨骼"), 1.f } };
+	auto Say = [](const TSharedPtr<FJsonValue>& V, float Scale) -> FString
+	{
+		if (!V.IsValid()) { return TEXT("-"); }
+		if (V->Type == EJson::Number) { return FString::SanitizeFloat(FMath::RoundToDouble(V->AsNumber() * Scale * 1000.) / 1000., 0); }
+		if (V->Type == EJson::Boolean) { return V->AsBool() ? TEXT("on") : TEXT("off"); }
+		if (V->Type == EJson::Array) { TArray<FString> Parts; for (const auto& X : V->AsArray()) { Parts.Add(X->Type == EJson::Number ? FString::SanitizeFloat(FMath::RoundToDouble(X->AsNumber() * 1000.) / 1000., 0) : X->AsString()); } return Parts.Num() ? FString::Join(Parts, TEXT(" ")) : TEXT("-"); }
+		return V->AsString();
+	};
+	auto Read = [&Say](const FString& Dir, TMap<FString, FRow>& Out)
+	{
+		TSharedPtr<FJsonObject> Request; if (!LoadJson(Dir / TEXT("request.json"), Request)) { return false; }
+		const TSharedPtr<FJsonObject> Set = Request->GetObjectField(TEXT("settings")); for (const FKey& K : Keys) { if (const TSharedPtr<FJsonValue> V = Set->TryGetField(K.Key)) { Out.Add(K.Key, { K.Label, K.Text, Say(V, K.Scale) }); } }
+		const TArray<TSharedPtr<FJsonValue>>* Areas = nullptr;
+		if (Set->TryGetArrayField(TEXT("regions"), Areas))
+		{
+			for (int32 I = 0; I < Areas->Num(); ++I)
+			{
+				const TSharedPtr<FJsonObject> Area = (*Areas)[I]->AsObject(), Own = Area->GetObjectField(TEXT("set")); const FString Name = Area->GetStringField(TEXT("name"));
+				for (const FKey& K : Keys) { if (const TSharedPtr<FJsonValue> V = Own->TryGetField(K.Key)) { Out.Add(Name + TEXT("/") + K.Key, { FString::Printf(TEXT("Area %d "), I + 1) + K.Label, Name + TEXT(" ") + K.Text, Say(V, K.Scale) }); } }
+				Out.Add(Name + TEXT("/chains"), { FString::Printf(TEXT("Area %d chains"), I + 1), Name + TEXT(" 的骨骼链"), Say(Area->TryGetField(TEXT("chains")), 1.f) });
+			}
+		}
+		return true;
+	};
+	OutLabel.Reset(); OutText.Reset(); TMap<FString, FRow> A, B; if (!Read(Before, A) || !Read(Now, B)) { return; }
+	TArray<FString> All, Label, Text; B.GetKeys(All); for (const auto& Row : A) { All.AddUnique(Row.Key); }
+	for (const FString& K : All)
+	{
+		const FRow* X = A.Find(K); const FRow* Y = B.Find(K); if (X && Y && X->Value == Y->Value) { continue; }
+		const FRow& Any = Y ? *Y : *X; const bool bLong = K.EndsWith(TEXT("chains")) || K.EndsWith(TEXT("_bones")); const FString From = X ? X->Value : TEXT("-"), To = Y ? Y->Value : TEXT("-");
+		Label.Add(bLong ? Any.Label + TEXT(" changed") : FString::Printf(TEXT("%s %s > %s"), *Any.Label, *From, *To)); Text.Add(bLong ? Any.Text + TEXT("变了") : FString::Printf(TEXT("%s %s → %s"), *Any.Text, *From, *To));
+	}
+	if (Label.Num() > 3) { const int32 More = Label.Num() - 3; Label.SetNum(3); Label.Add(FString::Printf(TEXT("+%d more"), More)); }
+	OutLabel = Label.Num() ? FString::Join(Label, TEXT("\n")) : TEXT("same settings"); OutText = Text.Num() ? FString::Join(Text, TEXT("；")) : TEXT("参数没有变");
+}
+
+bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString& JobDir, FString& OutError, const FTrial* Trial)
 {
 	if (!Asset.CharacterMesh) { OutError = TEXT("请选择角色网格体。"); return false; }
 	if (!Asset.GarmentMesh) { OutError = TEXT("请选择衣服网格体。"); return false; }
@@ -147,17 +211,24 @@ bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString
 		if (Most > MaxSectionBones) { OutError = FString::Printf(TEXT("这件衣服有一个材质分段用了 %d 根骨骼，手机渲染（ES3.1）最多 %d 根，超过就整件不显示。请把衣服分成两个材质，或者减少骨骼。"), Most, MaxSectionBones); return false; }
 	}
 	if (Asset.Clips.Num() == 0) { OutError = TEXT("动画列表是空的，请至少添加一个角色动画。"); return false; }
+	if (Trial && !Asset.Clips.IsValidIndex(Trial->Clip)) { OutError = FString::Printf(TEXT("“试算第几个动画”填的是 %d，动画列表只有 0～%d。"), Trial->Clip, Asset.Clips.Num() - 1); return false; }
 	const FString Folder = Asset.OutputFolder.Path; FText Reason;
 	if (!Folder.StartsWith(TEXT("/Game/")) || !FPackageName::IsValidLongPackageName(Folder / TEXT("Name"), false, &Reason)) { OutError = TEXT("输出文件夹要以 /Game/ 开头，现在是：") + Folder; return false; }
 	for (int32 I = 0; I < Asset.Clips.Num(); ++I)
 	{
+		if (Trial && I != Trial->Clip) { continue; }
 		const UAnimSequence* Anim = Asset.Clips[I].Animation; const FString Row = FString::Printf(TEXT("动画列表第 %d 行"), I + 1);
 		if (!Anim) { OutError = Row + TEXT("没有选择动画。"); return false; }
 		if (Anim->IsValidAdditive()) { OutError = Row + TEXT("是叠加动画，不能单独烘焙：") + Anim->GetName(); return false; }
 		if (Anim->GetSkeleton() != Asset.CharacterMesh->Skeleton) { OutError = Row + TEXT("和角色网格体的骨架不一致：") + Anim->GetName(); return false; }
 		if (Anim->GetRawNumberOfFrames() < 3 || Anim->SequenceLength <= 0.f) { OutError = Row + TEXT("太短，至少要 3 帧：") + Anim->GetName(); return false; }
-		if (!Asset.Clips[I].OutputName.IsEmpty() && !FName::IsValidXName(Asset.Clips[I].OutputName, INVALID_OBJECTNAME_CHARACTERS INVALID_LONGPACKAGE_CHARACTERS, &Reason)) { OutError = Row + TEXT("的输出名字含有不能用的字符：") + Asset.Clips[I].OutputName; return false; }
+		if (Trial && FMath::Min(Trial->Last, Anim->GetRawNumberOfFrames() - 1) - Trial->First < 2) { OutError = FString::Printf(TEXT("试算的帧范围不对：填的是第 %d～%d 帧，这个动画只有 0～%d 帧，至少要选 3 帧。"), Trial->First, Trial->Last, Anim->GetRawNumberOfFrames() - 1); return false; }
+		const FString Name = MakeOutputName(Asset, I); if (Trial) { continue; }
+		if (Name.IsEmpty()) { OutError = TEXT("“2 输出”的名字前缀和自定义后缀都是空的，请至少填一个。"); return false; }
+		if (!FName::IsValidXName(Name, INVALID_OBJECTNAME_CHARACTERS INVALID_LONGPACKAGE_CHARACTERS, &Reason)) { OutError = Row + TEXT("的输出名字含有不能用的字符（例如空格、点、斜杠）：") + Name; return false; }
 	}
+	const FString GarmentName = MakeOutputName(Asset, INDEX_NONE);
+	if (!Trial && Asset.bOptimiseWeights && !FName::IsValidXName(GarmentName, INVALID_OBJECTNAME_CHARACTERS INVALID_LONGPACKAGE_CHARACTERS, &Reason)) { OutError = TEXT("名字前缀或后缀含有不能用的字符（例如空格、点、斜杠）：") + GarmentName; return false; }
 	TArray<TSharedPtr<FJsonValue>> Regions;
 	if (Asset.Regions.Num())
 	{
@@ -185,11 +256,12 @@ bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString
 	FPreviewScene Scene(FPreviewScene::ConstructionValues().SetCreatePhysicsScene(false)); TArray<TSharedPtr<FJsonValue>> Clips;
 	for (int32 I = 0; I < Asset.Clips.Num(); ++I)
 	{
-		const FVertexClothBakeClip& Clip = Asset.Clips[I]; UAnimSequence* Anim = Clip.Animation; const int32 Keys = Anim->GetRawNumberOfFrames();
+		if (Trial && I != Trial->Clip) { continue; }
+		const FVertexClothBakeClip& Clip = Asset.Clips[I]; UAnimSequence* Anim = Clip.Animation; const int32 Keys = Anim->GetRawNumberOfFrames(), First = Trial ? Trial->First : 0, Last = Trial ? FMath::Min(Trial->Last, Keys - 1) : Keys - 1;
 		USkeletalMeshComponent* Comp = MakePoser(Scene, Asset.CharacterMesh, Anim);
 		if (!Comp) { OutError = TEXT("角色无法播放这个动画：") + Anim->GetName(); return false; }
 		TArray<uint8> Data;
-		for (int32 K = 0; K < Keys; ++K)
+		for (int32 K = First; K <= Last; ++K)
 		{
 			Pose(Comp, KeyTime(Anim, K, Keys));
 			TArray<FTransform> Local = Comp->GetBoneSpaceTransforms();
@@ -198,18 +270,19 @@ bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString
 			for (const FTransform& T : Local) { Put(Data, T); }
 		}
 		Scene.RemoveComponent(Comp);
-		const FString File = FString::Printf(TEXT("clip_%02d.bin"), I);
+		const FString File = FString::Printf(TEXT("clip_%02d.bin"), Clips.Num());
 		if (!FFileHelper::SaveArrayToFile(Data, *(JobDir / File))) { OutError = TEXT("无法写入任务文件夹：") + JobDir; return false; }
 		auto Info = MakeShared<FJsonObject>(); const float RateScale = Anim->RateScale > 0.f ? Anim->RateScale : 1.f;
-		Info->SetStringField(TEXT("name"), Anim->GetName()); Info->SetStringField(TEXT("asset"), Anim->GetPathName()); Info->SetStringField(TEXT("file"), File); Info->SetNumberField(TEXT("keys"), Keys);
+		Info->SetStringField(TEXT("name"), Anim->GetName()); Info->SetStringField(TEXT("asset"), Anim->GetPathName()); Info->SetStringField(TEXT("file"), File); Info->SetNumberField(TEXT("keys"), Last - First + 1);
+		if (Trial) { Info->SetNumberField(TEXT("first"), First); Info->SetNumberField(TEXT("all_keys"), Keys); }
 		Info->SetNumberField(TEXT("rate"), double(Keys - 1) / Anim->SequenceLength * RateScale);          // the speed it is seen at decides how the cloth moves
-		Info->SetStringField(TEXT("mode"), Clip.Playback == EVertexClothPlayback::Loop ? TEXT("loop") : Clip.Playback == EVertexClothPlayback::Once ? TEXT("once") : TEXT("auto"));
-		Info->SetStringField(TEXT("output"), Clip.OutputName.IsEmpty() ? DefaultName(Anim, Asset.GarmentMesh) : Clip.OutputName);
+		Info->SetStringField(TEXT("mode"), Trial ? TEXT("once") : Clip.Playback == EVertexClothPlayback::Loop ? TEXT("loop") : Clip.Playback == EVertexClothPlayback::Once ? TEXT("once") : TEXT("auto"));
+		Info->SetStringField(TEXT("output"), MakeOutputName(Asset, I));
 		Clips.Add(MakeShared<FJsonValueObject>(Info));
 	}
 
 	auto Set = MakeShared<FJsonObject>();
-	Set->SetStringField(TEXT("quality"), Asset.Quality == EVertexClothQuality::Preview ? TEXT("preview") : Asset.Quality == EVertexClothQuality::Fine ? TEXT("fine") : TEXT("standard"));
+	Set->SetStringField(TEXT("quality"), Trial && Trial->bFast ? TEXT("draft") : Asset.Quality == EVertexClothQuality::Preview ? TEXT("preview") : Asset.Quality == EVertexClothQuality::Fine ? TEXT("fine") : TEXT("standard"));
 	Set->SetNumberField(TEXT("fixed_below"), Asset.FixedBelowPercent / 100.); Set->SetNumberField(TEXT("hold"), Asset.Hold); Set->SetNumberField(TEXT("slack"), Asset.Slack); Set->SetBoolField(TEXT("optimise_weights"), Asset.bOptimiseWeights); Set->SetBoolField(TEXT("floating"), Asset.bSimulateFloating); Set->SetNumberField(TEXT("density"), Asset.Density); Set->SetNumberField(TEXT("stretch"), Asset.Stretch);
 	Set->SetNumberField(TEXT("bend"), Asset.Bend); Set->SetNumberField(TEXT("drag"), Asset.Drag); Set->SetNumberField(TEXT("damping"), Asset.Damping); Set->SetNumberField(TEXT("friction"), Asset.Friction); Set->SetNumberField(TEXT("margin"), Asset.CollisionMargin);
 	Set->SetArrayField(TEXT("air_flow"), { MakeShared<FJsonValueNumber>(Asset.AirFlow.X), MakeShared<FJsonValueNumber>(Asset.AirFlow.Y), MakeShared<FJsonValueNumber>(Asset.AirFlow.Z) });
@@ -218,7 +291,7 @@ bool VertexClothBake::WriteJob(const UVertexClothBakeAsset& Asset, const FString
 
 	if (Regions.Num()) { Set->SetArrayField(TEXT("regions"), Regions); }
 
-	auto Request = MakeShared<FJsonObject>(); Request->SetNumberField(TEXT("version"), 1); Request->SetStringField(TEXT("output_folder"), Folder); Request->SetObjectField(TEXT("settings"), Set);
+	auto Request = MakeShared<FJsonObject>(); Request->SetNumberField(TEXT("version"), 1); Request->SetStringField(TEXT("output_folder"), Folder); Request->SetStringField(TEXT("garment_output"), GarmentName); Request->SetObjectField(TEXT("settings"), Set);
 	Request->SetObjectField(TEXT("character"), Character); Request->SetObjectField(TEXT("garment"), Garment); Request->SetArrayField(TEXT("clips"), Clips);
 	if (!SaveJson(JobDir / TEXT("request.json"), Request)) { OutError = TEXT("无法写入任务文件夹：") + JobDir; return false; }
 	return true;
@@ -236,12 +309,12 @@ bool VertexClothBake::ReadJob(const FString& JobDir, TArray<FVertexClothBakeResu
 	for (int32 I = 0; bSame && I < Bones; ++I) { bSame = Ref.GetBoneName(I).ToString() == BoneRows[I]->AsObject()->GetStringField(TEXT("name")); }
 	if (!bSame) { OutError = TEXT("衣服的骨骼在烘焙之后被改过，结果对不上了，请重新烘焙。"); return false; }
 
-	FAssetToolsModule& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
 	FPreviewScene Scene(FPreviewScene::ConstructionValues().SetCreatePhysicsScene(false)); float WorstCm = 0.f, WorstDeg = 0.f; TArray<FString> Failures;
 	const TSharedPtr<FJsonObject>* Weights = nullptr; USkeletalMesh* Wear = Garment;                               // the garment the animations are made for
 	if (Status->TryGetObjectField(TEXT("weights"), Weights))
 	{
-		FString PackageName, AssetName; AssetTools.Get().CreateUniqueAssetName(Request->GetStringField(TEXT("output_folder")) / Garment->GetName() + TEXT("_VBaked"), TEXT(""), PackageName, AssetName);
+		FString PackageName, AssetName, Wanted; if (!Request->TryGetStringField(TEXT("garment_output"), Wanted) || Wanted.IsEmpty()) { Wanted = Garment->GetName() + TEXT("_VBaked"); }          // jobs from before the prefix
+		FreeName(Request->GetStringField(TEXT("output_folder")) / Wanted, PackageName, AssetName);
 		Wear = MakeWeightedCopy(Garment, JobDir / (*Weights)->GetStringField(TEXT("file")), PackageName, AssetName, OutError); if (!Wear) { return false; }
 		FAssetRegistryModule::AssetCreated(Wear); UE_LOG(LogVertexClothBake, Display, TEXT("Created %s with new weights on %d vertices"), *PackageName, int32((*Weights)->GetNumberField(TEXT("count"))));
 	}
@@ -257,7 +330,7 @@ bool VertexClothBake::ReadJob(const FString& JobDir, TArray<FVertexClothBakeResu
 		if (!bFinite) { Failures.Add(Name + TEXT("：结果里有无效数字，没有生成动画。")); continue; }
 
 		FString PackageName, AssetName;
-		AssetTools.Get().CreateUniqueAssetName(Request->GetStringField(TEXT("output_folder")) / Clip->GetStringField(TEXT("output")), TEXT(""), PackageName, AssetName);
+		FreeName(Request->GetStringField(TEXT("output_folder")) / Clip->GetStringField(TEXT("output")), PackageName, AssetName);
 		UPackage* Package = CreatePackage(*PackageName); UAnimSequence* Seq = NewObject<UAnimSequence>(Package, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
 		Seq->SetSkeleton(Garment->Skeleton); TArray<TArray<FTransform>> Local; Local.SetNum(Keys);
 		for (int32 K = 0; K < Keys; ++K)

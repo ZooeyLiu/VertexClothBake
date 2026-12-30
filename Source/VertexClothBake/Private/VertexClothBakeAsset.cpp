@@ -32,6 +32,17 @@ void UVertexClothBakeAsset::Bake() { FString Error; if (!StartBake(Error)) { FVe
 void UVertexClothBakeAsset::Cancel() { FVertexClothBakeJob::Get().Cancel(); }
 bool UVertexClothBakeAsset::IsBaking() { return FVertexClothBakeJob::Get().IsRunning(); }
 void UVertexClothBakeAsset::Pump() { FVertexClothBakeJob::Get().Tick(); }
+bool UVertexClothBakeAsset::StartTrial(FString& OutError) { return FVertexClothBakeJob::Get().StartTrial(*this, OutError); }
+void UVertexClothBakeAsset::ToggleTrial() { FVertexClothBakeJob::Get().ToggleTrial(*this); }
+FString UVertexClothBakeAsset::GetTrialText() { return FVertexClothBakeJob::Get().GetTrialText(); }
+
+TArray<FString> UVertexClothBakeAsset::GetOutputNames() const
+{
+	TArray<FString> Out; for (int32 I = 0; I < Clips.Num(); ++I) { Out.Add(VertexClothBake::MakeOutputName(*this, I)); }
+	if (Clips.Num() && bOptimiseWeights) { Out.Add(VertexClothBake::MakeOutputName(*this, INDEX_NONE)); }
+	return Out;
+}
+
 void UVertexClothBakeAsset::TogglePreview() { FVertexClothBakeJob::Get().TogglePreview(*this); }
 void UVertexClothBakeAsset::PreviewPlayPause() { FVertexClothBakeJob& Job = FVertexClothBakeJob::Get(); Job.SetPlaying(!Job.IsPlaying()); }
 void UVertexClothBakeAsset::PreviewStep(int32 Frames) { FVertexClothBakeJob& Job = FVertexClothBakeJob::Get(); Job.SetFrame(Job.GetFrame() + Frames); }

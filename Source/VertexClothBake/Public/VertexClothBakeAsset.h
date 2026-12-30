@@ -27,6 +27,13 @@ enum class EVertexClothQuality : uint8
 	Fine UMETA(DisplayName = "精细（慢）")
 };
 
+UENUM()
+enum class EVertexClothTrial : uint8
+{
+	Fast UMETA(DisplayName = "快速（看手感）"),
+	Exact UMETA(DisplayName = "准确（看穿插，用“3 布料”的质量）")
+};
+
 USTRUCT(BlueprintType)
 struct FVertexClothBakeClip
 {
@@ -36,7 +43,7 @@ struct FVertexClothBakeClip
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "动画", meta = (DisplayName = "角色动画"))
 	UAnimSequence* Animation = nullptr;
 
-	/** 留空则自动命名为 <动画名>_<衣服名>_VBaked。重名时自动加编号，不覆盖旧资产。 */
+	/** 留空就按“2 输出”的前缀和后缀起名。填了就用这里的完整名字，不加前缀。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "动画", meta = (DisplayName = "输出名字"))
 	FString OutputName;
 
@@ -188,6 +195,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "2 输出", meta = (DisplayName = "输出文件夹", ContentDir))
 	FDirectoryPath OutputFolder;
 
+	/** 新动画叫“前缀_后缀”，例如 V8_World_Run_1。留空就只用后缀。重名时后面自动加 _bake2、_bake3，不覆盖旧资产。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "2 输出", meta = (DisplayName = "名字前缀"))
+	FString NamePrefix = TEXT("VBaked");
+
+	/** 打勾：后缀就是动画列表里那个动画序列的名字。去掉勾：用下面自己填的后缀。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "2 输出", meta = (DisplayName = "后缀用动画序列的名字"))
+	bool bNameFromAnimation = true;
+
+	/** 一次烘焙几个动画时，后面自动加 _01、_02。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "2 输出", meta = (DisplayName = "自定义后缀", EditCondition = "!bNameFromAnimation"))
+	FString NameSuffix;
+
 	/** 质量越高，每帧算的小步越多，越不容易穿插，也越慢。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "3 布料", meta = (DisplayName = "质量"))
 	EVertexClothQuality Quality = EVertexClothQuality::Standard;
@@ -267,6 +286,29 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "4 骨骼反算", AdvancedDisplay, meta = (DisplayName = "强制自由的骨骼"))
 	TArray<FName> FreeBones;
 
+	/** 试算“动画列表”里的第几个，从 0 开始。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "0 试算", meta = (DisplayName = "试算第几个动画", ClampMin = "0"))
+	int32 TrialClip = 0;
+
+	/** 从第几帧开始。布料从这一帧的姿势静止起步，所以最好比想看的地方早 10～20 帧。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "0 试算", meta = (DisplayName = "开始帧", ClampMin = "0"))
+	int32 TrialStart = 0;
+
+	/** 到第几帧结束。段越短越快，建议 30～90 帧。超过动画长度时算到最后一帧。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "0 试算", meta = (DisplayName = "结束帧", ClampMin = "2"))
+	int32 TrialEnd = 60;
+
+	/** 快速：看布重不重、飘不飘、停得快不快；穿插和打结不准。准确：和烘焙用一样的精度，慢几倍。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "0 试算", meta = (DisplayName = "精度"))
+	EVertexClothTrial TrialQuality = EVertexClothTrial::Fast;
+
+	/** 最近两次算完的试算。 */
+	UPROPERTY()
+	FString LastTrial;
+
+	UPROPERTY()
+	FString OlderTrial;
+
 	UPROPERTY(VisibleAnywhere, Transient, BlueprintReadOnly, Category = "0 状态", meta = (DisplayName = "状态", MultiLine = true))
 	FString Status;
 
@@ -290,9 +332,25 @@ public:
 	UFUNCTION(CallInEditor, Category = "0 状态", meta = (DisplayName = "③ 打开报告"))
 	void OpenReport();
 
-	/** 在当前关卡的镜头前放一个临时的角色和衣服，循环播放结果；再点一次移除。不会保存进关卡。 */
+	/** 按现在的设置会生成的名字：动画列表里每个动画一个，最后是配套的衣服（不优化权重时没有）。重名的编号到生成时才加。 */
+	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
+	TArray<FString> GetOutputNames() const;
+
+	/** 在关卡原点放一个临时的角色和衣服（镜头自动转到正面），循环播放结果；再点一次移除。不会保存进关卡。 */
 	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
 	void TogglePreview();
+
+	/** 只算一小段的布料，不算骨骼，不生成资产。算完在关卡里和上一次试算并排循环播放。 */
+	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
+	bool StartTrial(FString& OutError);
+
+	/** 显示最近一次试算（左边是再上一次）；正在显示时关掉。 */
+	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
+	void ToggleTrial();
+
+	/** 正在显示试算时：这次和上次改了哪些参数。 */
+	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
+	static FString GetTrialText();
 
 	/** 预览控制：面板上的按钮和脚本共用。 */
 	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
@@ -337,7 +395,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
 	TArray<FString> GetChains() const;
 
-	/** 在当前关卡的镜头前放一个静止的角色，衣服按区域上色；再点一次移除。不会保存进关卡，也不需要先烘焙。 */
+	/** 在预览位置的右边放一个静止的角色（镜头自动转到正面），衣服按区域上色；再点一次移除。不会保存进关卡，也不需要先烘焙。 */
 	UFUNCTION(BlueprintCallable, Category = "VertexClothBake")
 	void ToggleRegionView();
 
