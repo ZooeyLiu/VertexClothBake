@@ -109,10 +109,14 @@ class Mesh:
 
     def skin(s, world):
         """world [F, J, 10] -> points [F, V, 3] in UE space."""
-        out = np.empty((len(world), len(s.p), 3)); w = s.W[:, s.used]
-        for f in range(len(world)):
-            m = matrix(world[f][s.used]); out[f] = np.einsum("vj,jab,vjb->va", w, m[:, :, :3], s.loc, optimize=True) + w @ m[:, :, 3]
-        return out
+        return moved(s.W[:, s.used], s.loc, lambda f: matrix(world[f][s.used]), len(world))
+
+
+def moved(W, loc, bones, F):
+    """Skinning. W: weights [V, J], loc: points seen from every bone [V, J, 3], bones(f): matrices of frame f [J, 3, 4] -> points [F, V, 3]. Only the bones a point really hangs on are worked out."""
+    v, j = np.nonzero(W); w = W[v, j][:, None]; x = loc[v, j] * w; on, at = np.unique(v, return_index=True); out = np.zeros((F, len(W), 3))
+    for f in range(F): m = bones(f)[j]; out[f, on] = np.add.reduceat(np.einsum("kab,kb->ka", m[:, :, :3], x) + w * m[:, :, 3], at, 0)
+    return out
 
 
 def outward(p, t):
@@ -148,15 +152,15 @@ class Job:
             from vcb_weld import edge_counts
             g, b = s.garment, s.body; m = wp.Mesh(points=wp.array(b.p / 100, dtype=wp.vec3, device="cpu"), indices=wp.array(b.tri.reshape(-1), dtype=wp.int32, device="cpu")); f, u = wp.zeros(len(g.p), dtype=int, device="cpu"), wp.zeros(len(g.p), dtype=wp.vec3, device="cpu")
             wp.launch(beside, dim=len(g.p), inputs=[m.id, wp.array(g.p / 100, dtype=wp.vec3, device="cpu")], outputs=[f, u], device="cpu"); W = np.einsum("vk,vkj->vj", u.numpy().astype(float), b.W[b.tri[f.numpy()]]); E, _ = edge_counts(g.tri); n = np.maximum(np.bincount(E.reshape(-1), minlength=len(W)), 1)[:, None]
-            for _ in range(rounds): x = np.zeros_like(W); np.add.at(x, E[:, 0], W[E[:, 1]]); np.add.at(x, E[:, 1], W[E[:, 0]]); W = np.where(n > 0, .5 * W + .5 * x / n, W)
+            on = np.where(W.any(0))[0]; w = W[:, on]          # evening out does not bring in other bones
+            for _ in range(rounds): x = np.zeros_like(w); np.add.at(x, E[:, 0], w[E[:, 1]]); np.add.at(x, E[:, 1], w[E[:, 0]]); w = .5 * w + .5 * x / n
+            W = np.zeros_like(W); W[:, on] = w
             W /= np.maximum(W.sum(1, keepdims=True), 1e-9); u = np.where(W.max(0) > 1e-4)[0]; W = W[:, u] / np.maximum(W[:, u].sum(1, keepdims=True), 1e-9); s.near = W, u, np.einsum("jab,vb->vja", b.inv[u][:, :, :3], g.p) + b.inv[u][None, :, :, 3]
         return s.near
 
     def carried(s, world):
         """world [F, J, 10] of the character -> the garment glued to the skin [F, V, 3] in UE space."""
-        W, u, loc = s.carry(); out = np.empty((len(world), len(W), 3))
-        for f in range(len(world)): m = matrix(world[f][u]); out[f] = np.einsum("vj,jab,vjb->va", W, m[:, :, :3], loc, optimize=True) + W @ m[:, :, 3]
-        return out
+        W, u, loc = s.carry(); return moved(W, loc, lambda f: matrix(world[f][u]), len(world))
 
     def body_keys(s, k):
         c = s.req["clips"][k]; J = len(s.body.bones); x = np.fromfile(os.path.join(s.path, c["file"]), "<f4").reshape(c["keys"], J, 10).astype(float); x[..., :4] /= np.linalg.norm(x[..., :4], axis=-1, keepdims=True); return x

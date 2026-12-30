@@ -51,6 +51,7 @@ private:
 	void SetFrameTime(float Time);
 	bool AddCompare(UVertexClothBakeAsset& Asset);
 	void RemoveCompare();
+	void PlaceLabels();
 	TArray<USkeletalMeshComponent*> Players() const;
 
 	FProcHandle Process;
@@ -72,4 +73,6 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> CompareBody;
 	TWeakObjectPtr<UVertexClothBakeCloth> CompareCloth;
 	TArray<TWeakObjectPtr<UTextRenderComponent>> Labels;
+	FName LabelBone;
+	float LabelHeight = 0.f;
 };

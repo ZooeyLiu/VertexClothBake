@@ -81,7 +81,7 @@ def run(path, st):
     def solve(d, **kw):
         clip, m = d["clip"], d["m"]; t1 = time.time(); d["R"], d["rig"] = vcb_fit.fit(job, cloth, clip.garment_world_keys[:m], to_ue(d["Y"][:m]), to_ue(clip.body_keys[:m]), clip.loop, st.tick, **kw); d["fit_s"] = d.get("fit_s", 0) + time.time() - t1; d["local"], d["world"] = pose(d, d["R"], d["rig"])
 
-    am = vcb_fit.area(rest, job.garment.tri)[cloth.moving]; gap = lambda x, Y: np.linalg.norm(x - Y, axis=2)[:, cloth.moving] * 100; rms = lambda x: float(np.sqrt((x ** 2 @ am).mean() / am.sum())); names = [c["name"] for c in job.req["clips"]]; clips, todo = [None] * n, []
+    am = vcb_fit.area(rest, job.garment.tri)[cloth.moving]; gap = lambda x, Y: np.linalg.norm(x - Y, axis=2)[:, cloth.moving] * 100; rms = lambda x: float(np.sqrt((x ** 2 @ am).mean() / am.sum())); names = [c["name"] for c in job.req["clips"]]; clips, todo = [None] * n, []; vcb_fit.Helpers.get()          # the helpers of the bone solve start while the first cloth is simulated
     for k, name in enumerate(names):
         a, b = .02 + .68 * k / n, .02 + .68 * (k + 1) / n; tag = "%s（%d/%d）" % (name, k + 1, n)
         try:
@@ -102,6 +102,7 @@ def run(path, st):
         info = {"optimised": True, "points": len(new), "vertices": len(raw), "before_cm": [round(x, 2) for x in first]}; st.data["weights"] = {"file": "weights.bin", "count": len(raw)}
         if len(names) == 1: notes.append("新权重只照着 1 个动作算。要给多个动作共用同一件衣服，请把它们放进同一次烘焙。")
     for i, d in enumerate(todo):
+        if job.set.get("calm", True): d["R"] = vcb_fit.calm(d["R"], d["clip"].body_keys[:d["m"]], d["clip"].rate, d["clip"].loop); d["local"], d["world"] = pose(d, d["R"], d["rig"])
         k, clip, Yk = d["k"], d["clip"], d["Y"]; st.stage(d["name"] + "：检查结果", .97 + .02 * i / len(todo), .97 + .02 * (i + 1) / len(todo)); bones = to_sim(job.garment.skin(d["world"])); skinned = clip.garm_keys; e, e0 = gap(bones, Yk), gap(skinned, Yk); ms = lambda x: vcb_check.measure(x, clip.body_keys, tri, job.garment.tri, cloth.moving, skinned, clip.loop, clip.rate)
         loose = job.free[cloth.moving] >= .75; part = lambda q: round(float(np.sqrt((e[:, q] ** 2 @ am[q]).mean() / am[q].sum())), 2) if q.any() else 0.0
         r = {"name": d["name"], "keys": clip.keys, "rate": clip.rate, "loop": clip.loop, "notes": clip.notes, "moving_points": int(cloth.moving.sum()), "solved_bones": len(d["rig"].active), "bone_names": [job.garment.bones[x] for x in d["rig"].active], "sim": d["sim"], "fit_seconds": round(d["fit_s"], 1),

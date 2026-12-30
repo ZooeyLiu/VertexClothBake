@@ -22,6 +22,8 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshModel.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
 #define LOCTEXT_NAMESPACE "VertexClothBake"
@@ -86,7 +88,7 @@ void FVertexClothBakeJob::Tick()
 	{
 		for (USkeletalMeshComponent* Comp : Players()) { if (Comp != PreviewBody.Get()) { Comp->SetPosition(PreviewBody->GetPosition(), false); } }
 		if (IsComparing()) { Distance = CompareCloth->DistanceTo(PreviewGarment.Get()); }
-		if (GCurrentLevelEditingViewportClient) { for (const auto& Label : Labels) { if (Label.IsValid()) { Label->SetWorldRotation(FRotator(0.f, (GCurrentLevelEditingViewportClient->GetViewLocation() - Label->GetComponentLocation()).Rotation().Yaw, 0.f)); } } }
+		PlaceLabels();
 	}
 	const double Now = FPlatformTime::Seconds();
 	if (!IsRunning() || Now - LastPoll < .5) { return; }
@@ -148,6 +150,18 @@ void FVertexClothBakeJob::RemoveCompare()
 	if (GEditor) { GEditor->RedrawLevelEditingViewports(); }
 }
 
+void FVertexClothBakeJob::PlaceLabels()
+{
+	const USkeletalMeshComponent* Bodies[2] = { CompareBody.Get(), PreviewBody.Get() };
+	for (int32 I = 0; I < Labels.Num() && I < 2; ++I)
+	{
+		UTextRenderComponent* Label = Labels[I].Get(); if (!Label || !Bodies[I]) { continue; }
+		const FVector Where = (LabelBone.IsNone() ? Bodies[I]->GetComponentLocation() : Bodies[I]->GetBoneLocation(LabelBone)) + FVector(0.f, 0.f, LabelHeight); FRotator Turn = Label->GetComponentRotation();
+		if (GCurrentLevelEditingViewportClient) { Turn = FRotator(0.f, (GCurrentLevelEditingViewportClient->GetViewLocation() - Where).Rotation().Yaw, 0.f); }
+		Label->SetWorldLocationAndRotation(Where, Turn);
+	}
+}
+
 bool FVertexClothBakeJob::AddCompare(UVertexClothBakeAsset& Asset)
 {
 	RemoveCompare(); FString File, Error; const int32 Index = Asset.Results.IndexOfByPredicate([this](const FVertexClothBakeResult& R) { return R.Baked && R.Baked == PreviewAnim.Get(); });
@@ -160,12 +174,20 @@ bool FVertexClothBakeJob::AddCompare(UVertexClothBakeAsset& Asset)
 	const bool bOk = Cloth->Setup(R.Garment ? R.Garment : Asset.GarmentMesh, File, Body, R.Baked->SequenceLength, Error);
 	if (bOk)
 	{
-		const FBoxSphereBounds Box = Main->SkeletalMesh->GetBounds(); const float Top = Box.Origin.Z + Box.BoxExtent.Z + 12.f;
+		// The labels stay above the head in every pose: they follow the head bone, as high above it as the top of the character is in the rest pose. Without such a bone they stand above the character's origin.
+		const FBoxSphereBounds Box = Main->SkeletalMesh->GetBounds(); float Top = Box.Origin.Z + Box.BoxExtent.Z; const FReferenceSkeleton& Skeleton = Main->SkeletalMesh->RefSkeleton; LabelBone = NAME_None;
+		if (const FSkeletalMeshModel* Model = Main->SkeletalMesh->GetImportedModel())
+		{
+			if (Model->LODModels.Num()) { float High = -MAX_FLT; for (const FSkelMeshSection& Section : Model->LODModels[0].Sections) { for (const FSoftSkinVertex& V : Section.SoftVertices) { High = FMath::Max(High, V.Position.Z); } } if (High > -MAX_FLT) { Top = High; } }
+		}
+		for (int32 B = 0; B < Skeleton.GetNum() && LabelBone.IsNone(); ++B) { if (Skeleton.GetBoneName(B).ToString().Contains(TEXT("Head"))) { LabelBone = Skeleton.GetBoneName(B); Top -= Main->SkeletalMesh->GetComposedRefPoseMatrix(B).GetOrigin().Z; } }
+		LabelHeight = FMath::Max(Top, 0.f) + 6.f;
 		for (int32 I = 0; I < 2; ++I)
 		{
-			UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Actor, NAME_None, RF_Transient); Label->SetupAttachment(Main); Label->SetRelativeLocation(FVector(I ? 0.f : -150.f, 0.f, Top)); Label->SetText(FText::FromString(I ? TEXT("Bones") : TEXT("Vertex Cloth")));
+			UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Actor, NAME_None, RF_Transient); Label->SetupAttachment(Main); Label->SetText(FText::FromString(I ? TEXT("Bones") : TEXT("Vertex Cloth")));
 			Label->SetWorldSize(14.f); Label->SetHorizontalAlignment(EHTA_Center); Label->SetTextRenderColor(I ? FColor(255, 140, 0) : FColor(0, 90, 255)); Label->RegisterComponent(); Labels.Add(Label);
 		}
+		PlaceLabels();
 	}
 	else { RemoveCompare(); Notify(Error, false); }
 	Package->SetDirtyFlag(bDirty); SetSpeed(Speed); SetPlaying(!bPaused); return bOk;

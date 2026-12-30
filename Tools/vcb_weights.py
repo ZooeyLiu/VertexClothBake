@@ -44,10 +44,12 @@ def reweight(job, cloth, W0, clips):
     at = {n: k for k, (n, _) in enumerate(S)}; N = [set() for _ in range(cloth.n)]
     for a, b in edge_counts(cloth.nt)[0]: N[a].add(int(b)); N[b].add(int(a))
     now = np.stack([np.bincount(cloth.node[cloth.V], W[cloth.V][:, j], cloth.n) for j in range(J)], 1) / cloth.count; old = np.stack([np.bincount(cloth.node[cloth.V], W0[cloth.V][:, j], cloth.n) for j in range(J)], 1) / cloth.count; A = []
+    flat = [(len(M), M.transpose(1, 0, 2, 3).reshape(J, -1, 4), Y.transpose(1, 0, 2).reshape(Y.shape[1], -1)) for M, Y in clips]          # by bone and by point, all keys in a row
     for k, (n, vs) in enumerate(S):
         c = C[k]; a = np.zeros((len(c),) * 2)
-        for M, Y in clips:
-            for u in vs: X = np.einsum("fkab,kb->fka", M[:, c], L[u, c]) - Y[:, u][:, None]; a += np.einsum("fka,fla->kl", X, X) / len(M) / len(vs) / len(clips)
+        for F, M, Y in flat:
+            B = M[c]
+            for u in vs: X = (B @ L[u, c][..., None])[..., 0] - Y[u]; a += X @ X.T / F / len(vs) / len(clips)
         A.append(a)
     for s in range(SWEEPS):
         for k, (n, vs) in enumerate(S):

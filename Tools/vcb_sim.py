@@ -16,7 +16,7 @@ from vcb_io import BakeError
 from vcb_regions import Regions, across
 
 QUALITY = {"preview": dict(iterations=8, sub=(10, 30), mm=2.0, mm_far=6.0), "standard": dict(iterations=12, sub=(25, 80), mm=1.0, mm_far=3.0), "fine": dict(iterations=16, sub=(40, 120), mm=.7, mm_far=2.0)}
-TRI_KD, EDGE_KD, CONTACT_KE, CONTACT_KD, PUSH, LEASH_KE, REST_NEAR, SWING, CURL, LOST, PULL, HEAL = 1e-2, 1e-4, 1e4, 1e-2, .015, 2e3, 1.5, 90., 24., .03, 80., .5
+TRI_KD, EDGE_KD, CONTACT_KE, CONTACT_KD, PUSH, LEASH_KE, REST_NEAR, SWING, CURL, LOST, PULL, HEAL, LIFT, STUCK, CAUGHT, FLOAT = 1e-2, 1e-4, 1e4, 1e-2, .015, 2e3, 1.5, 90., 24., .03, 80., .5, .03, .05, .12, .25
 
 
 @wp.kernel
@@ -39,16 +39,17 @@ def push_count(mesh: wp.uint64, pts: wp.array[wp.vec3], ids: wp.array[wp.int32],
     """lost: 1 = on its way back, nothing stops it; 2 = back, comes out of the body from any depth and is an ordinary point again."""
     i = ids[wp.tid()]
     if lost[i] == 1: return
-    q = wp.mesh_query_point_sign_normal(mesh, pts[i], wp.where(lost[i] == 2, 0.12, max_depth)); back = lost[i] == 2; lost[i] = 0
+    q = wp.mesh_query_point_sign_normal(mesh, pts[i], wp.where(lost[i] == 2, 0.12, max_depth)); back = lost[i] == 2; lost[i] = wp.where(lost[i] == 3, 3, 0)
     if q.result and q.sign < 0.0 and back: pts[i] = wp.mesh_eval_position(mesh, q.face, q.u, q.v) + wp.mesh_eval_face_normal(mesh, q.face) * offset
     elif q.result and q.sign < 0.0:
         cp = wp.mesh_eval_position(mesh, q.face, q.u, q.v); wp.atomic_add(n, 0, 1); wp.atomic_max(deep, 0, wp.length(pts[i] - cp)); pts[i] = cp + wp.mesh_eval_face_normal(mesh, q.face) * offset
 
 
 @wp.kernel
-def skin_in_front(mesh: wp.uint64, pts: wp.array[wp.vec3], tri: wp.array2d[wp.int32], hangs: wp.array[wp.int32], lost: wp.array[wp.int32], max_depth: float, offset: float, move: wp.array[wp.vec3], n: wp.array[float]):
+def skin_in_front(mesh: wp.uint64, pts: wp.array[wp.vec3], tri: wp.array2d[wp.int32], hangs: wp.array[wp.int32], lost: wp.array[wp.int32], max_depth: float, offset: float, skin: wp.array2d[wp.int32], skin_speed: wp.array[float], speed: wp.array[float], dt: float, move: wp.array[wp.vec3], n: wp.array[float]):
     """A cloth face with all its corners outside the body can still have skin in front of its middle or of a side, and contact then holds it on the wrong side. Its corners are lifted until the skin is covered.
-    Hanging cloth only: in the bend of an arm the layers of a sleeve would be pushed into each other."""
+    Hanging cloth only: in the bend of an arm the layers of a sleeve would be pushed into each other.
+    Hardly faster than the skin there or the place of the cloth moves: while a body kneels or sits still, contact and lifting would push the cloth to and fro for ever."""
     f = wp.tid(); v = wp.vec3i(tri[f, 0], tri[f, 1], tri[f, 2])
     for k in range(4):
         x, all = wp.vec3(0.0), int(0); m = wp.where(k == 3, 3, 2)
@@ -57,7 +58,16 @@ def skin_in_front(mesh: wp.uint64, pts: wp.array[wp.vec3], tri: wp.array2d[wp.in
         q = wp.mesh_query_point_sign_normal(mesh, x, max_depth)
         if not q.result or q.sign >= 0.0: continue
         d = wp.mesh_eval_position(mesh, q.face, q.u, q.v) + wp.mesh_eval_face_normal(mesh, q.face) * offset - x
+        fast = wp.max(skin_speed[skin[q.face, 0]], wp.max(skin_speed[skin[q.face, 1]], skin_speed[skin[q.face, 2]]))
+        for j in range(m): fast = wp.max(fast, speed[v[(k + j) % 3]])
+        d = d * wp.min(1.0, (LIFT + fast) * dt / wp.max(wp.length(d), 1.0e-9))
         for j in range(m): i = v[(k + j) % 3]; wp.atomic_add(move, i, d); wp.atomic_add(n, i, 1.0)
+
+
+@wp.kernel
+def pace(place: wp.array[wp.vec3], before: wp.array[wp.vec3], dt: float, speed: wp.array[float]):
+    """How fast the place of a point moves (m/s); it forgets within about a tenth of a second."""
+    i = wp.tid(); speed[i] = wp.max(wp.length(place[i] - before[i]) / dt, speed[i] * (1.0 - 8.0 * dt))
 
 
 @wp.kernel
@@ -67,15 +77,34 @@ def lift(move: wp.array[wp.vec3], n: wp.array[float], pts: wp.array[wp.vec3]):
 
 
 @wp.kernel
+def ground(pts: wp.array[wp.vec3], before: wp.array[wp.vec3], qd: wp.array[wp.vec3], ids: wp.array[wp.int32], z: float, shift: wp.vec3, frame_v: wp.vec3, mu: float):
+    """Cloth does not sink into the floor; what lies on it is slowed down by friction. shift: how far the moving origin went in this step."""
+    i = ids[wp.tid()]; p = pts[i]
+    if p[2] >= z: return
+    d = p + shift - before[i]; k = 1.0 - wp.min(1.0, mu * (z - p[2]) / wp.max(wp.sqrt(d[0] * d[0] + d[1] * d[1]), 1.0e-9)); pts[i] = wp.vec3(before[i][0] - shift[0] + d[0] * k, before[i][1] - shift[1] + d[1] * k, z)
+    v = qd[i] + frame_v; qd[i] = wp.vec3(v[0] * k, v[1] * k, wp.max(v[2], 0.0)) - frame_v
+
+
+@wp.kernel
 def air_drag(qd: wp.array[wp.vec3], mass: wp.array[float], frame_v: wp.vec3, k: wp.array[float], wind: wp.vec3, f: wp.array[wp.vec3]):
     i = wp.tid(); f[i] = -k[i] * mass[i] * (qd[i] + frame_v - wind)
 
 
 @wp.kernel
-def leash(q: wp.array[wp.vec3], target: wp.array[wp.vec3], ids: wp.array[wp.int32], ghost: int, hold: wp.array[float], reach: wp.array[float], ke: wp.array[float], lost: wp.array[wp.int32], off: wp.array[float], far: wp.array[float]):
+def leash(q: wp.array[wp.vec3], target: wp.array[wp.vec3], ids: wp.array[wp.int32], ghost: int, hold: wp.array[float], reach: wp.array[float], ke: wp.array[float], lost: wp.array[wp.int32], off: wp.array[float], far: wp.array[float], loose: wp.array[wp.int32], dt: float, late: wp.array[float]):
+    """lost: 1 = far from its place, touches nothing until it is back. 3 = cloth that does not hang freely (a sleeve, a ribbon) and is caught: other cloth lets it go, the body only when it is caught worse than that.
+    late: for how long it has been too far away. Cloth that is thrown about is too far away for a moment only, cloth that is caught stays there."""
     k = wp.tid(); d = wp.length(q[ids[k]] - target[ghost + k]); off[ids[k]] = d / wp.max(reach[k], 1.0e-4); ke[k] = hold[k] + LEASH_KE * wp.max(0.0, 1.0 - reach[k] / wp.max(d, 1.0e-6))
-    if d > far[k]: lost[ids[k]] = 1
+    late[k] = wp.where(d > far[k], late[k] + dt, wp.max(0.0, late[k] - 4.0 * dt))
+    if loose[ids[k]] == 1 and d > far[k]: lost[ids[k]] = 1
+    elif d > far[k] + STUCK and late[k] > 2.0 * CAUGHT: lost[ids[k]] = 1
+    elif d > far[k] and late[k] > CAUGHT and lost[ids[k]] != 1: lost[ids[k]] = 3
     elif d <= reach[k] + 0.5 * LOST and lost[ids[k]] == 1: lost[ids[k]] = 2
+    elif d <= reach[k] + 0.5 * LOST and lost[ids[k]] == 3: lost[ids[k]] = 0
+
+
+@wp.func
+def gone(x: int): return wp.where(x == 1 or x == 2, 1, 0)
 
 
 @wp.kernel
@@ -83,21 +112,22 @@ def let_go_points(pairs: wp.array[wp.int32], tri: wp.array2d[wp.int32], lost: wp
     """A point far beyond its leash is where cloth cannot be: it has turned over or slipped behind something that now blocks the way back. Until it is back it touches nothing."""
     i = wp.tid(); v, f = pairs[2 * i], pairs[2 * i + 1]; n = lost.shape[0]
     if v < 0 or f < 0: return
-    m = wp.where(v < n, lost[wp.min(v, n - 1)], 0)
+    m, caught, cloth = int(0), int(0), v < n and tri[f, 0] < n
+    if v < n: m += gone(lost[v]); caught += lost[v]
     for j in range(3):
-        if tri[f, j] < n: m += lost[tri[f, j]]
-    if m > 0: pairs[2 * i + 1] = -1
+        if tri[f, j] < n: m += gone(lost[tri[f, j]]); caught += lost[tri[f, j]]
+    if m > 0 or (cloth and caught > 0): pairs[2 * i + 1] = -1
 
 
 @wp.kernel
 def let_go_edges(pairs: wp.array[wp.int32], edge: wp.array2d[wp.int32], lost: wp.array[wp.int32]):
     i = wp.tid(); a, b = pairs[2 * i], pairs[2 * i + 1]; n = lost.shape[0]
     if a < 0 or b < 0: return
-    m = int(0)
+    m, caught, cloth = int(0), int(0), edge[a, 2] < n and edge[b, 2] < n
     for j in range(2, 4):
-        if edge[a, j] < n: m += lost[edge[a, j]]
-        if edge[b, j] < n: m += lost[edge[b, j]]
-    if m > 0: pairs[2 * i + 1] = -1
+        if edge[a, j] < n: m += gone(lost[edge[a, j]]); caught += lost[edge[a, j]]
+        if edge[b, j] < n: m += gone(lost[edge[b, j]]); caught += lost[edge[b, j]]
+    if m > 0 or (cloth and caught > 0): pairs[2 * i + 1] = -1
 
 
 @wp.kernel
@@ -220,6 +250,28 @@ def mark_folds(edge: wp.array2d[wp.int32], fold: wp.array[float], hangs: wp.arra
 
 
 @wp.kernel
+def prop(mesh: wp.uint64, q: wp.array[wp.vec3], hangs: wp.array[wp.int32], first: wp.array[wp.int32], above: wp.array[wp.int32], floor: float, before: wp.array[wp.int32], held: wp.array[wp.int32]):
+    """Does something carry this cloth? The floor or a nearly level part of the body (a lap, the back of someone kneeling) right below it, or below the cloth between it and the place where it is fixed."""
+    i = wp.tid()
+    if hangs[i] == 0: held[i] = 0; return
+    h = wp.where(q[i][2] < floor + 0.03, 1, 0)
+    for k in range(first[i], first[i + 1]): h = wp.max(h, before[above[k]])
+    if h == 0:
+        a = wp.mesh_query_point_no_sign(mesh, q[i], 0.03)
+        if a.result and wp.mesh_eval_face_normal(mesh, a.face)[2] > 0.7: h = 1
+    held[i] = h
+
+
+@wp.kernel
+def mark_floating(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], frame_v: wp.vec3, ids: wp.array[wp.int32], ghost: int, target: wp.array[wp.vec3], hangs: wp.array[wp.int32], held: wp.array[wp.int32], length: wp.array[float], undo: wp.array[float], on: wp.array[wp.int32]):
+    """Hanging cloth that rests in the air although nothing carries it and its own place is clearly lower: a coarse sheet that is twisted or curved stands up by itself, real cloth would fall."""
+    k = wp.tid(); i = ids[k]
+    if hangs[i] == 0 or held[i] == 1: return
+    led = undo[i] > 0.0
+    if q[i][2] - target[ghost + k][2] > wp.where(led, 0.08, FLOAT) * length[i] and (led or wp.length(qd[i] + frame_v) < 0.25): on[i] = 1
+
+
+@wp.kernel
 def knots(on: wp.array[wp.int32], hangs: wp.array[wp.int32], bad: wp.array[wp.int32], dt: float, first: float, tie: wp.array[float], wait: wp.array[float], undo: wp.array[float], lost: wp.array[wp.int32]):
     """tie: for how long a point of hanging cloth has been part of a knot (it goes through cloth or is folded back). A knot that has not opened after a while never does; its points are then led back to their place through everything
     (undo: since when, a second at most) until it is open. Only where that place is free (bad = 0). A point that gets into a knot again and again has to wait four times as long every time, or cloth at rest would twitch."""
@@ -322,6 +374,11 @@ def areas(model, c, o, x):
         t[q, 0] = side("bend", o["bend"]); t[q, 1] = EDGE_KD * side("damping", damp); model.edge_bending_properties.assign(t)
 
 
+def floor_height(body, dtf):
+    """The floor for every frame (metres). It is the height 0 of the character; where the body itself goes below that (knees, a seat), as low as the body, so that cloth is never squeezed between the two."""
+    low = np.minimum(0, body[:, :, 2].min(1)) - .01; n = max(1, int(round(.1 / dtf))); return np.array([low[max(0, f - n):f + n + 1].min() for f in range(len(low))])
+
+
 def simulate(job, cloth, clip, tick):
     """-> simulated garment points for every frame of the clip [F, V, 3], report. tick(fraction) raises when the user cancels."""
     o, c, q = job.set, cloth, QUALITY[job.set["quality"]]; F, dtf = len(clip.frames), clip.dt; margin = o["margin"] / 100; ng = c.n; dyn = c.dyn
@@ -343,10 +400,12 @@ def simulate(job, cloth, clip, tick):
     # and the body with itself (which would cost two thirds of the time).
     sol = newton.solvers.SolverVBD(model, iterations=q["iterations"], particle_enable_self_contact=True, particle_self_contact_margin=margin, particle_self_contact_gap=margin / 2, particle_topological_contact_filter_threshold=1, particle_rest_shape_contact_exclusion_radius=margin * REST_NEAR, particle_vertex_contact_buffer_size=128, particle_edge_contact_buffer_size=512,
                                    particle_external_vertex_contact_filtering_map=vm or None)
-    lost, far = wp.zeros(ng, dtype=wp.int32), wp.array(np.where(c.free_hanging, c.reach + LOST, 1e3)[gh], dtype=float); detect, near = sol._collision_detection_penetration_free, sol.trimesh_collision_info
+    lost, far = wp.zeros(ng, dtype=wp.int32), wp.array(np.where(c.reach < 100, c.reach + LOST, 1e3)[gh], dtype=float); detect, near = sol._collision_detection_penetration_free, sol.trimesh_collision_info
     pull, cross, nx, sides = float(o.get("untangle", PULL)), wp.zeros(4096, dtype=wp.vec2i), wp.zeros(1, dtype=int), int((model.edge_indices.numpy()[:, 2:4] < ng).all(1).sum()); sheet = wp.Mesh(points=wp.array(sl[0], dtype=wp.vec3), indices=wp.array(c.nt.reshape(-1), dtype=wp.int32)); mov, shape = wp.array(dyn.astype(np.int32), dtype=wp.int32), wp.array(c.rest_nodes, dtype=wp.vec3)
     heal, hangs, on, bad, tie, undo = float(o.get("heal", HEAL)) * bool(pull > 0 and c.hangs.any()), wp.array(c.hangs.astype(np.int32), dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=float), wp.zeros(ng, dtype=float); wait, off = wp.full(ng, heal, dtype=float), wp.zeros(ng, dtype=float)
 
+    up = [[j for j, _ in c.beside[i] if c.dist[j] < c.dist[i]] for i in range(ng)]; first, above = wp.array(np.cumsum([0] + [len(x) for x in up]), dtype=wp.int32), wp.array(np.array([j for x in up for j in x] or [0]), dtype=wp.int32); held, held0, length = wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.array(np.where(np.isfinite(c.dist), c.dist, 0), dtype=float)
+    late = wp.zeros(max(1, len(gh)), dtype=float); loose = wp.array(c.free_hanging.astype(np.int32), dtype=wp.int32); skin_tri, skin_speed, moved = wp.array(c.bt.astype(np.int32), dtype=wp.int32), wp.zeros(nb, dtype=float), np.linalg.norm(np.diff(bl, axis=0), axis=2) / dtf; speed, was = wp.zeros(ng, dtype=float), wp.array(sl[0], dtype=wp.vec3); floor = floor_height(clip.body, dtf) if o.get("ground", True) else None
     tired, before = wp.zeros(ng, dtype=float), wp.array(sl[0], dtype=wp.vec3); cover, move, hit = float(o.get("cover", .2)) / 100, wp.zeros(ng, dtype=wp.vec3), wp.zeros(ng, dtype=float)
 
     def crossed(points, flag=None):
@@ -366,7 +425,7 @@ def simulate(job, cloth, clip, tick):
     gid, hold, reach = wp.array(gh, dtype=wp.int32), wp.array(c.hold[gh], dtype=float), wp.array(c.reach[gh], dtype=float); assert model.spring_count == len(gh)
     out = np.zeros((F, ng, 3)); out[0] = start + org[0]; cn, cd = wp.zeros(1, dtype=int), wp.zeros(1, dtype=float); pushed, away, led = np.zeros(F), np.zeros(F), np.zeros(F); t0 = time.time(); done, total = 0, nsub.sum()
     for f in range(1, F):
-        ns = int(nsub[f - 1]); dt = dtf / ns; cn.zero_()
+        ns = int(nsub[f - 1]); dt = dtf / ns; cn.zero_(); skin_speed.assign(moved[max(0, f - max(1, int(round(.5 / dtf)))):f].max(0).astype(np.float32))
         for k, a in enumerate(wt): a.assign(tg[np.clip(f - 2 + k, 0, F - 1)])
         if len(gh):
             for k, a in enumerate(ct): a.assign(cl[np.clip(f - 2 + k, 0, F - 1)].astype(np.float32))
@@ -374,17 +433,19 @@ def simulate(job, cloth, clip, tick):
             fv = (curve(org, f - 1, (i + 1) / ns) - curve(org, f - 1, i / ns)) / dt; grav[:] = np.array([0, 0, -9.81]) - (fv - v_prev) / dt; model.gravity.assign(grav); v_prev = fv
             wp.launch(catmull, dim=N, inputs=[*wt, (i + 1) / ns], outputs=[ctl.particle_target_q]); wp.copy(bp, ctl.particle_target_q, 0, ng, nb); bm.refit(); wp.launch(push_out, dim=len(pid), inputs=[bm.id, ctl.particle_target_q, pid, margin])
             if len(gh): wp.launch(catmull, dim=len(gh), inputs=[*ct, (i + 1) / ns], outputs=[sk]); wp.launch(push_out, dim=len(gh), inputs=[bm.id, sk, cid, margin]); wp.launch(between, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, sk, gid, g0], outputs=[ctl.particle_target_q]); wp.launch(push_out, dim=len(gh), inputs=[bm.id, ctl.particle_target_q, gp, margin])
-            if len(gh): wp.launch(leash, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, gid, g0, hold, reach], outputs=[model.spring_stiffness, lost, off, far])
+            if len(gh): wp.launch(leash, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, gid, g0, hold, reach], outputs=[model.spring_stiffness, lost, off, far, loose, dt, late])
             s0.clear_forces(); wp.launch(air_drag, dim=ng, inputs=[s0.particle_qd, model.particle_mass, wp.vec3(*fv), drag, wind], outputs=[s0.particle_f])
             wp.launch(keep_side, dim=model.edge_count, inputs=[s0.particle_q, model.edge_indices, flat, side], outputs=[fold, model.edge_rest_angle])
             if pull > 0:
                 if heal and i == 0: ideal = wp.clone(s0.particle_q); wp.launch(in_place, dim=len(gh), inputs=[gid, hangs, ctl.particle_target_q, g0], outputs=[ideal]); crossed(ideal, bad)
                 crossed(s0.particle_q, on); wp.launch(patience, dim=ng, inputs=[on, ctl.particle_target_q, before, dt], outputs=[tired])
-                if heal: wp.launch(mark_folds, dim=sides, inputs=[model.edge_indices, fold, hangs, undo, off], outputs=[on]); wp.launch(knots, dim=ng, inputs=[on, hangs, bad, dt, heal], outputs=[tie, wait, undo, lost]); wp.launch(lead_back, dim=len(gh), inputs=[s0.particle_q, gid, g0, undo, 1.5 * dt], outputs=[ctl.particle_target_q, model.spring_stiffness])
+                if heal: wp.launch(mark_folds, dim=sides, inputs=[model.edge_indices, fold, hangs, undo, off], outputs=[on]); wp.copy(held0, held); wp.launch(prop, dim=ng, inputs=[bm.id, s0.particle_q, hangs, first, above, float(floor[f] - org[f][2]) if floor is not None else -1e3, held0], outputs=[held]); wp.launch(mark_floating, dim=len(gh), inputs=[s0.particle_q, s0.particle_qd, wp.vec3(*fv), gid, g0, ctl.particle_target_q, hangs, held, length, undo], outputs=[on]); wp.launch(knots, dim=ng, inputs=[on, hangs, bad, dt, heal], outputs=[tie, wait, undo, lost]); wp.launch(lead_back, dim=len(gh), inputs=[s0.particle_q, gid, g0, undo, 1.5 * dt], outputs=[ctl.particle_target_q, model.spring_stiffness])
                 wp.launch(pull_apart, dim=len(cross), inputs=[s0.particle_q, model.edge_indices, model.tri_indices, cross, nx, model.particle_mass, pull, tired], outputs=[s0.particle_f])
+            wp.launch(pace, dim=ng, inputs=[ctl.particle_target_q, was, dt], outputs=[speed]); wp.copy(was, ctl.particle_target_q, 0, 0, ng)
             sol.step(s0, s1, ctl, None, dt); s0, s1 = s1, s0
+            if floor is not None: u = (i + 1) / ns; o0, o1 = curve(org, f - 1, i / ns), curve(org, f - 1, u); wp.launch(ground, dim=len(ids), inputs=[s0.particle_q, s1.particle_q, s0.particle_qd, ids, float(floor[f - 1] * (1 - u) + floor[f] * u - o1[2]), wp.vec3(*(o1 - o0)), wp.vec3(*fv), o["friction"]])
             wp.launch(push_count, dim=len(ids), inputs=[bm.id, s0.particle_q, ids, PUSH, margin * .6, lost, cn, cd])
-            if cover: move.zero_(); hit.zero_(); wp.launch(skin_in_front, dim=len(c.nt), inputs=[bm.id, s0.particle_q, model.tri_indices, hangs, lost, PUSH, cover, move, hit]); wp.launch(lift, dim=ng, inputs=[move, hit, s0.particle_q])
+            if cover: move.zero_(); hit.zero_(); wp.launch(skin_in_front, dim=len(c.nt), inputs=[bm.id, s0.particle_q, model.tri_indices, hangs, lost, PUSH, cover, skin_tri, skin_speed, speed, dt, move, hit]); wp.launch(lift, dim=ng, inputs=[move, hit, s0.particle_q])
         x = s0.particle_q.numpy()[:ng]; pushed[f] = cn.numpy()[0] / ns / dyn.sum(); done += ns
         if not np.isfinite(x).all(): raise BakeError("动画 %s 的布料在第 %d 帧模拟发散了。请把质量档位调高，或把布料拉伸硬度调低后重试。" % (clip.name, clip.frames[f]))
         out[f] = x + org[f]; away[f] = (lost.numpy() > 0).sum(); led[f] = (undo.numpy() > 0).sum(); tick(done / total)
