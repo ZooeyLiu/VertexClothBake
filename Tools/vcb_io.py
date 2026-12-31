@@ -165,6 +165,13 @@ class Job:
     def body_keys(s, k):
         c = s.req["clips"][k]; J = len(s.body.bones); x = np.fromfile(os.path.join(s.path, c["file"]), "<f4").reshape(c["keys"], J, 10).astype(float); x[..., :4] /= np.linalg.norm(x[..., :4], axis=-1, keepdims=True); return x
 
+    def carriers(s):
+        """Bones of the character that move this garment: those it has weights on and all above them. An action may hold leftovers on bones of other clothes; they say nothing about whether it is a loop."""
+        g = s.garment; on = g.W.max(0) > 0
+        for i in range(len(g.parent) - 1, 0, -1):
+            if on[i] and g.parent[i] >= 0: on[g.parent[i]] = True
+        return [int(k) for i, k in enumerate(s.link) if on[i] and k >= 0]
+
     def garment_world(s, body_world):
         """Shared bones sit exactly on the character's bones, the others keep their reference pose under their parent."""
         g = s.garment; w = np.empty(body_world.shape[:-2] + (len(g.bones), 10))
@@ -188,7 +195,7 @@ class Clip:
         c = job.req["clips"][k]; s.name, s.rate, x = c["name"], float(c["rate"]), job.body_keys(k); s.keys = K = len(x); s.info = c; s.notes = []
         if K < 3: raise BakeError("动画 %s 只有 %d 帧，太短，无法模拟。" % (s.name, K))
         s.step = max(1, int(np.ceil(min_fps / s.rate - 1e-3))); s.dt = 1.0 / (s.rate * s.step)
-        ang = np.degrees(2 * np.arccos(np.clip(np.abs((x[0, :, :4] * x[-1, :, :4]).sum(-1)), 0, 1))); hop = np.linalg.norm(x[0, 1:, 4:7] - x[-1, 1:, 4:7], axis=-1); used = np.isin(np.arange(len(job.body.bones)), [int(i) for i in job.link if i >= 0])
+        ang = np.degrees(2 * np.arccos(np.clip(np.abs((x[0, :, :4] * x[-1, :, :4]).sum(-1)), 0, 1))); hop = np.linalg.norm(x[0, 1:, 4:7] - x[-1, 1:, 4:7], axis=-1); used = np.isin(np.arange(len(job.body.bones)), job.carriers())
         s.seam = float(ang[used].max()), float(hop[used[1:]].max()) if used[1:].any() else 0.0; closed = s.seam[0] < 1.0 and s.seam[1] < .5
         s.join = s.speed_at_seam(chain(x, job.body.parent)[:, used]); runs_on = s.join[0] < SEAM_JUMP and s.join[1] > SEAM_REST
         s.loop = {"auto": closed and runs_on, "loop": True, "once": False}[c["mode"]]

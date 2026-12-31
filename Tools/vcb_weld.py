@@ -60,20 +60,46 @@ def match(pos, T, n, a, b, d):
     return partner
 
 
+SPLIT = .1                                                               # a glued area may have this share of its nodes on edges where one sheet splits in two
+
+
+def half_glued(node, V, pos, nt, partner):
+    """Pairs of points to take apart again. Cloth with two faces glues completely. A flat bag (a stuffed leaf, a tassel) is thin only here and there: glued there, one sheet would split into two and join again,
+    with no clear front and back. Such an area stays what it was modelled as, a closed bag. -> mask of the points"""
+    E, count = edge_counts(nt); c = int(node.max()) + 1; bad = np.zeros(c, bool); bad[E[count > 2].reshape(-1)] = True; out = np.zeros(len(pos), bool)
+    if not bad.any(): return out
+    P = V[partner[V] >= 0]; two = np.zeros(c, bool); two[node[P[np.linalg.norm(pos[P] - pos[partner[P]], axis=1) > 1e-3]]] = True; e = E[two[E].all(1)]; g = np.arange(c)
+
+    def f(x):
+        while g[x] != x: g[x] = g[g[x]]; x = g[x]
+        return x
+    for a, b in e.tolist(): g[f(a)] = f(b)
+    area = np.array([f(x) for x in range(c)]); size, split = np.bincount(area, two, c), np.bincount(area, two & bad, c); part = two & (split > SPLIT * size)[area]; out[P[part[node[P]]]] = True; return out
+
+
 def weld(pos, tris, member, max_gap=0.012, opposite=-0.3, group=None):
     """member: points to simulate -> node of every point (-1 outside), triangles of the sheet, info."""
-    pos = pos.astype(np.float64); V = np.where(member)[0]; T = tris[member[tris].all(1)]; n = vnormals(pos, T); par = np.arange(len(pos))
+    pos = pos.astype(np.float64); V = np.where(member)[0]; T = tris[member[tris].all(1)]; n = vnormals(pos, T)
+    I, J, D = close_pairs(pos[V], max_gap)
+    if group is not None: k = group[V[I]] == group[V[J]]; I, J, D = I[k], J[k], D[k]                    # a separate piece is never glued to the cloth beside it
+    k = np.einsum("ij,ij->i", n[V[I]], n[V[J]]) <= opposite; partner = match(pos, T, n, V[I[k]], V[J[k]], D[k]); same = D < 1e-3; same = V[I[same]], V[J[same]]; taken = 0
+    for turn in range(10):
+        node, nt, c = join(pos, T, V, partner, same); apart = half_glued(node, V, pos, nt, partner)
+        if not apart.any(): break
+        taken += int(apart.sum()); partner[apart] = -1
+    return node, nt, {"points": int(len(V)), "nodes": int(c), "paired_points": int((partner[V] >= 0).sum()), "triangles": int(len(nt)), "bag_points": taken}
+
+
+def join(pos, T, V, partner, same):
+    """Glue the partners and the points at the same place -> node of every point, triangles, number of nodes."""
+    par = np.arange(len(pos))
 
     def find(x):
         while par[x] != x: par[x] = par[par[x]]; x = par[x]
         return x
-    I, J, D = close_pairs(pos[V], max_gap)
-    if group is not None: k = group[V[I]] == group[V[J]]; I, J, D = I[k], J[k], D[k]                    # a separate piece is never glued to the cloth beside it
-    k = np.einsum("ij,ij->i", n[V[I]], n[V[J]]) <= opposite; partner = match(pos, T, n, V[I[k]], V[J[k]], D[k])
     for a in V:
         if partner[a] > a: par[find(a)] = find(partner[a])
-    k = D < 1e-3
-    for a, b in zip(V[I[k]], V[J[k]]): par[find(a)] = find(b)
+    for a, b in zip(*same): par[find(a)] = find(b)
     while True:                                                          # until no two nodes sit within 1 mm of each other
         uniq, inv = np.unique([find(v) for v in V], return_inverse=True); inv = inv.reshape(-1); node = -np.ones(len(pos), np.int64); node[V] = inv; c = len(uniq); npos = np.zeros((c, 3)); np.add.at(npos, inv, pos[V]); npos /= np.bincount(inv, minlength=c)[:, None]
         a, b, _ = close_pairs(npos, 1e-3)
@@ -99,4 +125,4 @@ def weld(pos, tris, member, max_gap=0.012, opposite=-0.3, group=None):
         ns = np.unique(F[mem])
         if covered[ns].mean() < .5: keep += mem; covered[ns] = True
     nt = F[np.sort(np.array(keep, int))]; _, u = np.unique(np.sort(nt, 1), axis=0, return_index=True); nt = nt[np.sort(u)]
-    return node, nt, {"points": int(len(V)), "nodes": int(c), "paired_points": int((partner[V] >= 0).sum()), "triangles": int(len(nt))}
+    return node, nt, c

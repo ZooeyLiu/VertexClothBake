@@ -17,6 +17,9 @@ from vcb_regions import Regions, across
 
 QUALITY = {"preview": dict(iterations=8, sub=(10, 30), mm=2.0, mm_far=6.0), "standard": dict(iterations=12, sub=(25, 80), mm=1.0, mm_far=3.0), "fine": dict(iterations=16, sub=(40, 120), mm=.7, mm_far=2.0)}
 TRI_KD, EDGE_KD, CONTACT_KE, CONTACT_KD, PUSH, LEASH_KE, REST_NEAR, SWING, CURL, LOST, PULL, HEAL, LIFT, STUCK, CAUGHT, FLOAT = 1e-2, 1e-4, 1e4, 1e-2, .015, 2e3, 1.5, 90., 24., .03, 80., .5, .03, .05, .12, .25
+BAG, STUFF_KE, STUFF_KD, ABOVE, BAG_STANDS = .03, 1e3, .2, .10, .30                          # a bag thinner than this is stuffed: metres, N/m, N s/m; an arm starts this much higher than the cloth it goes through
+BAG_BEND = 10.                                                                       # times as stiff against bending as the rest of the cloth
+MOVED = .05                                                                          # metres the body has to move to take a second off the wait of a knot (garments with thin bags or stiff sleeves above hanging cloth)
 
 
 @wp.kernel
@@ -138,6 +141,69 @@ def let_go_edges(pairs: wp.array[wp.int32], edge: wp.array2d[wp.int32], lost: wp
         if edge[a, j] < n: m += gone(lost[edge[a, j]]); caught += lost[edge[a, j]]
         if edge[b, j] < n: m += gone(lost[edge[b, j]]); caught += lost[edge[b, j]]
     if m > 0 or (cloth and caught > 0): pairs[2 * i + 1] = -1
+
+
+@wp.func
+def from_above(upper: wp.array[wp.int32], a: int, b: int):
+    """upper: 1 = an arm, or a sleeve that only follows it; 2 = cloth that hangs from further down. These two do not stop each other."""
+    return (upper[a] == 1 and upper[b] == 2) or (upper[a] == 2 and upper[b] == 1)
+
+
+@wp.func
+def two_walls(p: wp.vec3, n: wp.vec3, q: wp.vec3, m: wp.vec3, thick: float):
+    """Two faces of the same thin bag: they look away from each other and the way from one to the other leads through its inside."""
+    d = q - p; return wp.dot(n, m) < -0.2 and wp.length(d) < thick and wp.dot(d, n) < 0.0 and wp.dot(d, m) > 0.0
+
+
+@wp.func
+def walls_point(rest: wp.array[wp.vec3], normal: wp.array[wp.vec3], piece: wp.array[wp.int32], v: int, i: int, j: int, k: int, thick: float):
+    if piece[v] != piece[i]: return False
+    p, a, b, c = rest[v], rest[i], rest[j], rest[k]; m = wp.normalize(wp.cross(b - a, c - a)); q = (a + b + c) / 3.0; u = q
+    for h in range(6):
+        if h == 0: u = a
+        elif h == 1: u = b
+        elif h == 2: u = c
+        elif h == 3: u = (a + b) * 0.5
+        elif h == 4: u = (b + c) * 0.5
+        else: u = (c + a) * 0.5
+        if wp.length_sq(u - p) < wp.length_sq(q - p): q = u
+    return two_walls(p, normal[v], q, m, thick)
+
+
+@wp.kernel
+def pass_points(pairs: wp.array[wp.int32], tri: wp.array2d[wp.int32], upper: wp.array[wp.int32], rest: wp.array[wp.vec3], normal: wp.array[wp.vec3], piece: wp.array[wp.int32], thick: float):
+    """What does not stop cloth: arms go right through a skirt in most actions, and the skirt, held at the waist, cannot get out of their way (pushed out, let go, back inside the arm, pushed out again: it would shake for ever);
+    and the two faces of a bag are held apart by its stuffing."""
+    w = wp.tid(); v, f = pairs[2 * w], pairs[2 * w + 1]; n = rest.shape[0]
+    if v < 0 or f < 0: return
+    i, j, k = tri[f, 0], tri[f, 1], tri[f, 2]
+    if from_above(upper, v, i) or from_above(upper, v, j) or from_above(upper, v, k): pairs[2 * w + 1] = -1; return
+    if thick > 0.0 and v < n and i < n and walls_point(rest, normal, piece, v, i, j, k, thick): pairs[2 * w + 1] = -1
+
+
+@wp.kernel
+def pass_edges(pairs: wp.array[wp.int32], edge: wp.array2d[wp.int32], upper: wp.array[wp.int32], rest: wp.array[wp.vec3], normal: wp.array[wp.vec3], piece: wp.array[wp.int32], thick: float):
+    w = wp.tid(); e, f = pairs[2 * w], pairs[2 * w + 1]; n = rest.shape[0]
+    if e < 0 or f < 0: return
+    a, b, c, d = edge[e, 2], edge[e, 3], edge[f, 2], edge[f, 3]
+    if from_above(upper, a, c) or from_above(upper, a, d) or from_above(upper, b, c) or from_above(upper, b, d): pairs[2 * w + 1] = -1; return
+    if thick <= 0.0 or a >= n or c >= n: return
+    if piece[a] != piece[c]: return
+    s = wp.closest_point_edge_edge(rest[a], rest[b], rest[c], rest[d], 1.0e-6); p, q = rest[a] + (rest[b] - rest[a]) * s[0], rest[c] + (rest[d] - rest[c]) * s[1]
+    if two_walls(p, wp.normalize(normal[a] + normal[b]), q, wp.normalize(normal[c] + normal[d]), thick): pairs[2 * w + 1] = -1
+
+
+@wp.kernel
+def real_crossings(raw: wp.array[wp.vec2i], n: wp.array[int], edge: wp.array2d[wp.int32], tri: wp.array2d[wp.int32], upper: wp.array[wp.int32], rest: wp.array[wp.vec3], normal: wp.array[wp.vec3], piece: wp.array[wp.int32], thick: float, out: wp.array[wp.vec2i], m: wp.array[int]):
+    """Crossings without those of cloth that does not stop each other."""
+    w = wp.tid()
+    if w >= n[0]: return
+    e, f = raw[w][0], raw[w][1]; a, b, i, j, k = edge[e, 2], edge[e, 3], tri[f, 0], tri[f, 1], tri[f, 2]
+    for h in range(2):
+        x = wp.where(h == 0, a, b)
+        if from_above(upper, x, i) or from_above(upper, x, j) or from_above(upper, x, k): return
+        if thick > 0.0 and walls_point(rest, normal, piece, x, i, j, k, thick): return
+    c = wp.atomic_add(m, 0, 1); out[c] = raw[w]
 
 
 @wp.kernel
@@ -275,6 +341,12 @@ def patience(on: wp.array[wp.int32], place: wp.array[wp.vec3], before: wp.array[
 
 
 @wp.kernel
+def new_chance(place: wp.array[wp.vec3], before: wp.array[wp.vec3], whole: wp.vec3, per: float, first: float, wait: wp.array[float]):
+    """A strip that got into knots again and again while its wearer sat has to wait up to 8 s for the next try, and stands out all that time after the wearer got up. The long wait is there for cloth at rest: every bit of way the body makes shortens it."""
+    i = wp.tid(); wait[i] = wp.max(first, wait[i] - wp.length(place[i] - before[i] + whole) / per)
+
+
+@wp.kernel
 def mark_folds(edge: wp.array2d[wp.int32], fold: wp.array[float], hangs: wp.array[wp.int32], undo: wp.array[float], off: wp.array[float], on: wp.array[wp.int32]):
     """Hanging cloth folded back on itself and far from its place: a coarse sheet that is curved can hold such a fold up like an arch. Small folds, as in a frill, are left alone."""
     e = wp.tid(); a, b, c, d = edge[e, 0], edge[e, 1], edge[e, 2], edge[e, 3]
@@ -356,7 +428,7 @@ class Cloth:
         s.reach = np.where(s.dyn & (f < .999) & (slack > 0), slack * f / np.maximum(1 - f, 1e-3), 1e3)                                # metres; 1e3 = no leash
         swing = s.at("swing", float(o.get("swing", SWING))); rope = np.minimum(2 * np.sin(np.radians(np.clip(swing, 1, 180)) / 2) * s.dist, s.dist ** 2 / (2 * s.at("curl", float(o.get("curl", CURL))) / 100)); q = s.dyn & ~loose
         s.reach[q] = np.minimum(s.reach[q], rope[q]); s.free_hanging = q & (s.reach >= rope); s.hangs = s.to_the_end(s.free_hanging); s.hung = int(s.free_hanging.sum()); s.stay = ~q | (own & ~s.free_hanging)                                                 # stay: only the bones count (ribbons, areas with their own numbers)
-        s.limb, s.body_limb = s.worn_on(job, loose)
+        s.limb, s.body_limb = s.worn_on(job, loose); s.piece = np.zeros(s.n, int); s.piece[s.node[s.V]] = pc[s.V]; s.upper, s.body_upper = s.from_outside(job); s.stuffing = s.stuff() if s.info["bag_points"] else np.zeros((0, 2), int); s.bag = np.isin(np.arange(s.n), s.stuffing); s.bag[np.unique(s.nt[s.bag[s.nt].any(1)])] |= len(s.stuffing) > 0
         if not s.dyn.any(): raise BakeError("在“固定程度” %.0f%% 下没有任何布料点能动，请调低它。" % (100 * thr.min()))
         s.moving = np.zeros(len(rest), bool); s.moving[s.V[s.dyn[s.node[s.V]]]] = True                  # garment points the simulation decides
         from vcb_io import to_sim as ts
@@ -400,8 +472,35 @@ class Cloth:
         on = np.full(len(g.bones), -1)                                       # garment bone -> limb of the character bone it hangs on
         for i, p in enumerate(g.parent): on[i] = limb[s_link] if (s_link := job.link[i]) >= 0 else (on[p] if p >= 0 else -1)
         ids = np.unique(on[on >= 0]); out = np.full(s.n, -1)
-        if len(ids): w = s.mean(np.stack([g.W[:, on == k].sum(1) for k in ids], 1)); k = w.argmax(1); q = (w.max(1) > .5) & ~s.hangs & ~floating; out[q] = ids[k[q]]
+        s.on_limb = np.full(s.n, -1)                                         # the same for all nodes, fixed ones too
+        if len(ids): w = s.mean(np.stack([g.W[:, on == k].sum(1) for k in ids], 1)); k = w.argmax(1); q = (w.max(1) > .5) & ~s.hangs & ~floating; out[q] = ids[k[q]]; q = w.max(1) > .5; s.on_limb[q] = ids[k[q]]
         return out, limb[top]
+
+    def from_outside(s, job):
+        """Arms and the cloth that hangs from the waist. -> for the nodes and for the points of the body: 1 = belongs to such an arm, 2 = cloth that hangs from further down, 0 = anything else.
+        A limb that starts below the place cloth hangs from lies under it and carries it: legs under a skirt, arms under a cape. One that starts clearly above it (ABOVE) and is long enough to get there comes from outside and goes wherever the animation wants.
+        Only limbs that wear cloth of which nothing is simulated: a simulated sleeve gives way by itself, and a bare arm pushes the cloth aside as before. No bone names."""
+        from vcb_io import to_sim
+        z = s.rest_nodes[:, 2]; far = np.where(np.isfinite(s.dist), s.dist, np.inf); at = np.arange(s.n); alone = s.dyn & ~np.isfinite(s.dist)
+        for i in np.argsort(far):                                            # the fixed node every moving node hangs from
+            up = [(s.dist[j] + l, j) for j, l in s.beside[i] if s.dist[j] < s.dist[i]] if s.dyn[i] and not alone[i] else []
+            if up: at[i] = at[min(up)[1]]
+        for k in np.unique(s.piece[alone]): m = np.where(alone & (s.piece == k))[0]; at[m] = m[z[m].argmax()]           # a piece of its own: its highest node
+        body = to_sim(job.body.p); low, up, h = z[at[s.dyn]].min(), [], np.inf
+        for l in np.unique(s.body_limb[s.body_limb >= 0]):
+            p = body[s.body_limb == l]; top = np.percentile(p[:, 2], 95); long = np.linalg.norm(p - p[p[:, 2] >= top].mean(0), axis=1).max()                             # where it starts, how far it reaches (an ear never gets to a skirt)
+            if (s.on_limb == l).any() and not s.dyn[s.on_limb == l].any() and low + ABOVE < top < low + long: up.append(l); h = min(h, top)
+        if not up: return np.zeros(s.n, int), np.zeros(len(body), int)
+        mine = np.isin(s.on_limb, up); hang = s.dyn & (z[at] < h - ABOVE) & ~mine[at] & ~mine
+        return np.where(mine, 1, np.where(hang, 2, 0)), np.isin(s.body_limb, up).astype(int)
+
+    def stuff(s):
+        """Pairs of nodes on the two faces of a thin bag that hold each other at a distance."""
+        N, E = vnormals(s.rest_nodes, s.nt), edge_counts(s.nt)[0]; I, J, D = close_pairs(s.rest_nodes, BAG); d = s.rest_nodes[J] - s.rest_nodes[I]; dot = lambda a, b: np.einsum("ij,ij->i", a, b); at_all = np.unique(s.nt)
+        k = (s.piece[I] == s.piece[J]) & (s.dyn[I] | s.dyn[J]) & (dot(N[I], N[J]) < -.2) & (dot(d, N[I]) < 0) & (dot(d, N[J]) > 0) & np.isin(I, at_all) & np.isin(J, at_all) & ~np.isin(I * s.n + J, E[:, 0] * s.n + E[:, 1]); I, J, D = I[k], J[k], D[k]; got, out = np.zeros(s.n, int), []
+        for x in np.argsort(D, kind="stable"):                               # the nearest ones first, three for every node
+            if min(got[I[x]], got[J[x]]) < 3: out.append((I[x], J[x])); got[I[x]] += 1; got[J[x]] += 1
+        return np.array(out, int).reshape(-1, 2)
 
     def at(s, key, base):
         """A setting at every node, with what the areas change."""
@@ -424,6 +523,19 @@ def areas(model, c, o, x):
         t[q, 0] = side("bend", o["bend"]); t[q, 1] = EDGE_KD * side("damping", damp); model.edge_bending_properties.assign(t)
 
 
+def firm_bags(model, c):
+    """A thin closed bag of triangles is like a plastic bottle: pushed in, it has a second shape with every edge as long as before, and cloth is too weak against bending to pop back. What is stuffed keeps its shape better."""
+    if not len(c.stuffing) or BAG_BEND == 1: return
+    e = model.edge_indices.numpy(); q = ((e >= 0) & (e < c.n)).all(1); q[q] = c.bag[e[q]].all(1); t = model.edge_bending_properties.numpy(); t[q] *= BAG_BEND; model.edge_bending_properties.assign(t)
+
+
+def colours(b, pairs):
+    """Groups of points the solver may move at the same time: no two of a group share a triangle or a bit of stuffing."""
+    from newton._src.sim.graph_coloring import ColoringAlgorithm, color_graph, construct_particle_graph
+    m = np.array(b.tri_materials); g = construct_particle_graph(np.array(b.tri_indices, dtype=np.int32), (m[:, 0] != 0) | (m[:, 1] != 0), None, None, None, None); g = g.numpy() if hasattr(g, "numpy") else np.asarray(g)
+    g = np.unique(np.sort(np.concatenate([g, pairs.astype(g.dtype)]), 1), axis=0); b.particle_color_groups = color_graph(b.particle_count, wp.array(g, dtype=int, device="cpu"), True, 1.1, ColoringAlgorithm.MCS)
+
+
 def floor_height(body, dtf):
     """The floor for every frame (metres). It is the height 0 of the character; where the body itself goes below that (knees, a seat), as low as the body, so that cloth is never squeezed between the two."""
     low = np.minimum(0, body[:, :, 2].min(1)) - .01; n = max(1, int(round(.1 / dtf))); return np.array([low[max(0, f - n):f + n + 1].min() for f in range(len(low))])
@@ -439,24 +551,37 @@ def simulate(job, cloth, clip, tick, redo=None):
     nsub = np.clip(np.ceil(1.25 * np.maximum(st(c.near) / q["mm"], st(~c.near) / q["mm_far"])), *q["sub"]).astype(int); v_prev = (org[f0 + 1] - org[f0]) / dtf if not f0 else (org[f0] - org[f0 - 1]) / dtf
     w = o["air_flow"]; wind = wp.vec3(w[0] / 100, -w[1] / 100, w[2] / 100)
     bp = wp.array(bl[0], dtype=wp.vec3); bm = wp.Mesh(points=bp, indices=wp.array(c.bt.reshape(-1), dtype=wp.int32)); ids = wp.array(np.where(dyn)[0], dtype=wp.int32); p = wp.array(sl[0], dtype=wp.vec3)
-    for _ in range(4): wp.launch(push_out, dim=len(ids), inputs=[bm.id, p, ids, margin])
+    free_arms = bool(o.get("aside", True)); through = (c.upper == 2) & free_arms; rest_of = c.bt[(c.body_upper[c.bsel][c.bt] == 0).any(1)] if through.any() else c.bt                     # what the arms go through touches the body without its arms
+    bm2 = wp.Mesh(points=bp, indices=wp.array(rest_of.reshape(-1), dtype=wp.int32)) if through.any() else bm; skin2 = wp.array(rest_of.astype(np.int32), dtype=wp.int32)
+
+    def split(numbers, nodes):
+        """Points by the body they touch -> [(mesh, its faces, numbers of the points)]. numbers: where the points are stored, nodes: which cloth nodes they are."""
+        numbers, k = np.asarray(numbers, int), through[np.asarray(nodes, int)]; return [(m, f, wp.array(numbers[q], dtype=wp.int32)) for m, f, q in ((bm, 0, ~k), (bm2, 1, k)) if q.any()]
+    mine = split(np.where(dyn)[0], np.where(dyn)[0])
+    for _ in range(4):
+        for m, _f, i in mine: wp.launch(push_out, dim=len(i), inputs=[m.id, p, i, margin])
     start = p.numpy(); b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0., 0., -9.81))
 
     def add(x, t, rho, a, kd, ek, ed): b.add_cloth_mesh(pos=wp.vec3(0., 0., 0.), rot=wp.quat_identity(), scale=1., vel=wp.vec3(0., 0., 0.), vertices=[wp.vec3(*y) for y in x], indices=t.reshape(-1).tolist(), density=rho, tri_ke=a, tri_ka=a, tri_kd=kd, edge_ke=ek, edge_kd=ed, particle_radius=margin)
     add(sl[0], c.nt, o["density"], o["stretch"], TRI_KD * float(o.get("damping", 1)), o["bend"], EDGE_KD * float(o.get("damping", 1))); add(bl[0], c.bt, 1., 1e3, 0., 0., 0.); g0 = b.particle_count; gh = np.where((c.hold > 1e-3) | (c.reach < 100))[0]
     for k, n in enumerate(gh): b.add_particle(wp.vec3(*sl[0][n]), wp.vec3(0., 0., 0.), 1e-3, radius=0.); b.add_spring(int(n), g0 + k, max(float(c.hold[n]), 1e-6), 0., 0.)
-    b.color(); model = b.finalize(); areas(model, c, o, sl[0]); model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_mu = CONTACT_KE, CONTACT_KD, o["friction"]; N = model.particle_count
+    for i, j in c.stuffing.tolist(): b.add_spring(i, j, STUFF_KE, STUFF_KD, 0.)
+    if len(c.stuffing): colours(b, c.stuffing)
+    else: b.color()
+    model = b.finalize(); areas(model, c, o, sl[0]); firm_bags(model, c); model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_mu = CONTACT_KE, CONTACT_KD, o["friction"]; N = model.particle_count
     kin = np.ones(N, bool); kin[:ng] = ~dyn; flag = model.particle_flags.numpy(); flag[kin] |= int(newton.ParticleFlags.KINEMATIC); model.particle_flags.assign(flag)
     vm = {g0 + k: list(range(model.tri_count)) for k in range(len(gh))}
     # Neighbouring faces do check each other, so a fold cannot go through itself. What is closer than 1.5 x margin in the rest shape never touches: neighbours, panels that lie on each other, cloth that lies on the skin,
     # and the body with itself (which would cost two thirds of the time).
-    sol = newton.solvers.SolverVBD(model, iterations=q["iterations"], particle_enable_self_contact=True, particle_self_contact_margin=margin, particle_self_contact_gap=margin / 2, particle_topological_contact_filter_threshold=1, particle_rest_shape_contact_exclusion_radius=margin * REST_NEAR, particle_vertex_contact_buffer_size=128, particle_edge_contact_buffer_size=512,
+    room, most = 256 if through.any() or len(c.stuffing) else 512, 0         # places for contacts of one edge; most of the time goes into looking through empty ones. The busiest edge of moving cloth is written into the report
+    sol = newton.solvers.SolverVBD(model, iterations=q["iterations"], particle_enable_self_contact=True, particle_self_contact_margin=margin, particle_self_contact_gap=margin / 2, particle_topological_contact_filter_threshold=1, particle_rest_shape_contact_exclusion_radius=margin * REST_NEAR, particle_vertex_contact_buffer_size=128, particle_edge_contact_buffer_size=room,
                                    particle_external_vertex_contact_filtering_map=vm or None)
     lost, far = wp.zeros(ng, dtype=wp.int32), wp.array(np.where(c.reach < 100, c.reach + LOST, 1e3)[gh], dtype=float); detect, near = sol._collision_detection_penetration_free, sol.trimesh_collision_info
     pull, cross, nx, sides = float(o.get("untangle", PULL)), wp.zeros(4096, dtype=wp.vec2i), wp.zeros(1, dtype=int), int((model.edge_indices.numpy()[:, 2:4] < ng).all(1).sum()); sheet = wp.Mesh(points=wp.array(sl[0], dtype=wp.vec3), indices=wp.array(c.nt.reshape(-1), dtype=wp.int32)); mov, shape = wp.array(dyn.astype(np.int32), dtype=wp.int32), wp.array(c.rest_nodes, dtype=wp.vec3)
     heal, hangs, on, bad, tie, undo = float(o.get("heal", HEAL)) * bool(pull > 0 and c.hangs.any()), wp.array(c.hangs.astype(np.int32), dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=float), wp.zeros(ng, dtype=float); wait, off = wp.full(ng, heal, dtype=float), wp.zeros(ng, dtype=float)
 
-    up = [[j for j, _ in c.beside[i] if c.dist[j] < c.dist[i]] for i in range(ng)]; first, above = wp.array(np.cumsum([0] + [len(x) for x in up]), dtype=wp.int32), wp.array(np.array([j for x in up for j in x] or [0]), dtype=wp.int32); held, held0, length = wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.array(np.where(np.isfinite(c.dist), c.dist, 0), dtype=float)
+    far_from = np.where(np.isfinite(c.dist), c.dist, 0)                      # a bag is as stiff as its thickness: it stands off its place by some centimetres right where it begins, and that is no knot
+    up = [[j for j, _ in c.beside[i] if c.dist[j] < c.dist[i]] for i in range(ng)]; first, above = wp.array(np.cumsum([0] + [len(x) for x in up]), dtype=wp.int32), wp.array(np.array([j for x in up for j in x] or [0]), dtype=wp.int32); held, held0, length = wp.zeros(ng, dtype=wp.int32), wp.zeros(ng, dtype=wp.int32), wp.array(np.where(c.bag, np.maximum(BAG_STANDS, far_from), far_from), dtype=float)
     late = wp.zeros(max(1, len(gh)), dtype=float); loose = wp.array(c.free_hanging.astype(np.int32), dtype=wp.int32); skin_tri, skin_speed, moved = wp.array(c.bt.astype(np.int32), dtype=wp.int32), wp.zeros(nb, dtype=float), np.linalg.norm(np.diff(bl, axis=0), axis=2) / dtf; speed, was = wp.zeros(ng, dtype=float), wp.array(sl[0], dtype=wp.vec3); floor = floor_height(clip.body, dtf) if o.get("ground", True) else None
     tired, before = wp.zeros(ng, dtype=float), wp.array(sl[0], dtype=wp.vec3); cover, move, hit = float(o.get("cover", .2)) / 100, wp.zeros(ng, dtype=wp.vec3), wp.zeros(ng, dtype=float)
 
@@ -464,14 +589,19 @@ def simulate(job, cloth, clip, tick, redo=None):
     which = wp.array(np.where(((ei >= ng) & (ei < ng + nb)).all(1) & np.isin(c.body_limb[c.bsel][np.clip(ei - ng, 0, nb - 1)], np.unique(c.limb[c.limb >= 0])).all(1))[0], dtype=wp.int32); worn = worn and len(which) > 0 and bool(o.get("through", True)); poke, npoke = wp.zeros(4096, dtype=wp.vec2i), wp.zeros(1, dtype=int)
     onp, tiredp, beforep, movn, faces = wp.zeros(N, dtype=wp.int32), wp.zeros(N, dtype=float), wp.array(np.concatenate([sl[0], bl[0], sl[0][gh]]), dtype=wp.vec3), wp.array(np.concatenate([dyn, np.zeros(N - ng, bool)]).astype(np.int32), dtype=wp.int32), len(c.nt)
 
+    loose_edges = (np.r_[dyn, np.zeros(N - ng, bool)][model.edge_indices.numpy()[:, 2:4]]).any(1)
+    aside, thick = bool(through.any() or len(c.stuffing)), BAG if len(c.stuffing) else 0.; upper = np.zeros(N, np.int32); upper[:ng] = c.upper * free_arms; upper[ng:ng + nb] = c.body_upper[c.bsel] * free_arms; both = [wp.array(upper, dtype=wp.int32), shape, wp.array(vnormals(c.rest_nodes, c.nt), dtype=wp.vec3), wp.array(c.piece, dtype=wp.int32), thick]; cross0 = wp.zeros_like(cross); n0 = wp.zeros(1, dtype=int)
+
     def crossed(points, flag=None):
         """Crossings of the sheet with these points -> cross, nx; the points concerned are marked in flag."""
         wp.copy(sheet.points, points, 0, 0, ng); sheet.refit(); nx.zero_(); wp.launch(find_crossings, dim=sides, inputs=[sheet.id, sheet.points, model.edge_indices, model.tri_indices, mov, shape, margin * REST_NEAR], outputs=[cross, nx])
+        if aside: wp.copy(cross0, cross); wp.copy(n0, nx); nx.zero_(); wp.launch(real_crossings, dim=len(cross), inputs=[cross0, n0, model.edge_indices, model.tri_indices, *both], outputs=[cross, nx])
         if flag is not None: flag.zero_(); wp.launch(mark, dim=len(cross), inputs=[model.edge_indices, model.tri_indices, cross, nx], outputs=[flag])
 
     def detect_and_let_go(*a, **k):
         detect(*a, **k); points, edges = near.vertex_colliding_triangles, near.edge_colliding_edges
         if len(gh): wp.launch(let_go_points, dim=len(points) // 2, inputs=[points, model.tri_indices, lost, limb]); wp.launch(let_go_edges, dim=len(edges) // 2, inputs=[edges, model.edge_indices, lost, limb])
+        if aside: wp.launch(pass_points, dim=len(points) // 2, inputs=[points, model.tri_indices, *both]); wp.launch(pass_edges, dim=len(edges) // 2, inputs=[edges, model.edge_indices, *both])
         if pull > 0: wp.launch(free_points, dim=len(points) // 2, inputs=[points, model.edge_indices, cross, nx]); wp.launch(free_edges, dim=len(edges) // 2, inputs=[edges, model.edge_indices, model.tri_indices, cross, nx])
         if worn: wp.launch(free_points, dim=len(points) // 2, inputs=[points, model.edge_indices, poke, npoke]); wp.launch(free_edges, dim=len(edges) // 2, inputs=[edges, model.edge_indices, model.tri_indices, poke, npoke])
     sol._collision_detection_penetration_free = detect_and_let_go
@@ -480,10 +610,10 @@ def simulate(job, cloth, clip, tick, redo=None):
         ol = old - org[:, None]; q0[:ng] = ol[f0]; q0[ng:ng + nb] = bl[f0]; q0[g0:] = sl[f0][gh]; bp.assign(bl[f0].astype(np.float32)); was.assign(sl[f0].astype(np.float32)); before.assign(sl[f0].astype(np.float32)); beforep.assign(np.concatenate([sl[f0], bl[f0], sl[f0][gh]]).astype(np.float32))
         if f0: v = s0.particle_qd.numpy(); v[:ng] = (ol[f0] - ol[f0 - 1]) / dtf; s0.particle_qd.assign(v)
     s0.particle_q.assign(q0); ctl.particle_target_q = wp.zeros(N, dtype=wp.vec3)
-    tg = np.concatenate([sl, bl, sl[:, gh]], 1).astype(np.float32); pid = wp.array(np.concatenate([np.where(~dyn)[0], g0 + np.arange(len(gh))]), dtype=wp.int32); wt = [wp.array(tg[0], dtype=wp.vec3) for _ in range(4)]; grav = model.gravity.numpy()
-    cl = np.stack([c.mean(x) for x in clip.carry])[:, gh] - org[:, None]; cl[:, c.stay[gh]] = sl[:, gh][:, c.stay[gh]]; sk, ct = wp.zeros(max(1, len(gh)), dtype=wp.vec3), [wp.zeros(max(1, len(gh)), dtype=wp.vec3) for _ in range(4)]; cid, gp = wp.array(np.arange(len(gh)), dtype=wp.int32), wp.array(g0 + np.arange(len(gh)), dtype=wp.int32)
+    tg = np.concatenate([sl, bl, sl[:, gh]], 1).astype(np.float32); pid = split(np.concatenate([np.where(~dyn)[0], g0 + np.arange(len(gh))]), np.concatenate([np.where(~dyn)[0], gh])); wt = [wp.array(tg[0], dtype=wp.vec3) for _ in range(4)]; grav = model.gravity.numpy()
+    cl = np.stack([c.mean(x) for x in clip.carry])[:, gh] - org[:, None]; cl[:, c.stay[gh]] = sl[:, gh][:, c.stay[gh]]; sk, ct = wp.zeros(max(1, len(gh)), dtype=wp.vec3), [wp.zeros(max(1, len(gh)), dtype=wp.vec3) for _ in range(4)]; cid, gp = split(np.arange(len(gh)), gh), split(g0 + np.arange(len(gh)), gh); f2 = through[c.nt].any(1); cover_faces = [(m, k, wp.array(c.nt[q].astype(np.int32), dtype=wp.int32)) for m, k, q in ((bm, 0, ~f2), (bm2, 1, f2)) if q.any()]
     flat, side, fold = wp.clone(model.edge_rest_angle), wp.zeros(model.edge_count, dtype=wp.int32), wp.zeros(model.edge_count, dtype=float)
-    gid, hold, reach = wp.array(gh, dtype=wp.int32), wp.array(c.hold[gh], dtype=float), wp.array(c.reach[gh], dtype=float); assert model.spring_count == len(gh)
+    gid, hold, reach = wp.array(gh, dtype=wp.int32), wp.array(c.hold[gh], dtype=float), wp.array(c.reach[gh], dtype=float); assert model.spring_count == len(gh) + len(c.stuffing)
     out = np.zeros((F, ng, 3)) if not redo else old.copy(); out[f0] = start + org[0] if not redo else old[f0]; cn, cd = wp.zeros(1, dtype=int), wp.zeros(1, dtype=float); pushed, away, led = np.zeros(F), np.zeros(F), np.zeros(F); t0 = time.time(); done, total = 0, nsub[f0:].sum()
     for f in range(f0 + 1, F):
         ns = int(nsub[f - 1]); dt = dtf / ns; cn.zero_(); skin_speed.assign(moved[max(0, f - max(1, int(round(.5 / dtf)))):f].max(0).astype(np.float32))
@@ -493,15 +623,23 @@ def simulate(job, cloth, clip, tick, redo=None):
         if redo: guard.frame(f)
         for i in range(ns):
             fv = (curve(org, f - 1, (i + 1) / ns) - curve(org, f - 1, i / ns)) / dt; grav[:] = np.array([0, 0, -9.81]) - (fv - v_prev) / dt; model.gravity.assign(grav); v_prev = fv
-            wp.launch(catmull, dim=N, inputs=[*wt, (i + 1) / ns], outputs=[ctl.particle_target_q]); wp.copy(bp, ctl.particle_target_q, 0, ng, nb); bm.refit(); wp.launch(push_out, dim=len(pid), inputs=[bm.id, ctl.particle_target_q, pid, margin])
-            if len(gh): wp.launch(catmull, dim=len(gh), inputs=[*ct, (i + 1) / ns], outputs=[sk]); wp.launch(push_out, dim=len(gh), inputs=[bm.id, sk, cid, margin]); wp.launch(between, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, sk, gid, g0], outputs=[ctl.particle_target_q]); wp.launch(push_out, dim=len(gh), inputs=[bm.id, ctl.particle_target_q, gp, margin])
+            wp.launch(catmull, dim=N, inputs=[*wt, (i + 1) / ns], outputs=[ctl.particle_target_q]); wp.copy(bp, ctl.particle_target_q, 0, ng, nb); bm.refit()
+            if bm2 is not bm: bm2.refit()
+            for m, _f, k in pid: wp.launch(push_out, dim=len(k), inputs=[m.id, ctl.particle_target_q, k, margin])
+            if len(gh):
+                wp.launch(catmull, dim=len(gh), inputs=[*ct, (i + 1) / ns], outputs=[sk])
+                for m, _f, k in cid: wp.launch(push_out, dim=len(k), inputs=[m.id, sk, k, margin])
+                wp.launch(between, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, sk, gid, g0], outputs=[ctl.particle_target_q])
+                for m, _f, k in gp: wp.launch(push_out, dim=len(k), inputs=[m.id, ctl.particle_target_q, k, margin])
             if len(gh): wp.launch(leash, dim=len(gh), inputs=[s0.particle_q, ctl.particle_target_q, gid, g0, hold, reach], outputs=[model.spring_stiffness, lost, off, far, loose, dt, late])
             s0.clear_forces(); wp.launch(air_drag, dim=ng, inputs=[s0.particle_qd, model.particle_mass, wp.vec3(*fv), drag, wind], outputs=[s0.particle_f])
             wp.launch(keep_side, dim=model.edge_count, inputs=[s0.particle_q, model.edge_indices, flat, side], outputs=[fold, model.edge_rest_angle])
             if pull > 0:
                 if heal and i == 0: ideal = wp.clone(s0.particle_q); wp.launch(in_place, dim=len(gh), inputs=[gid, hangs, ctl.particle_target_q, g0], outputs=[ideal]); crossed(ideal, bad)
-                crossed(s0.particle_q, on); wp.launch(patience, dim=ng, inputs=[on, ctl.particle_target_q, before, dt], outputs=[tired])
-                if heal: wp.launch(mark_folds, dim=sides, inputs=[model.edge_indices, fold, hangs, undo, off], outputs=[on]); wp.copy(held0, held); wp.launch(prop, dim=ng, inputs=[bm.id, s0.particle_q, hangs, first, above, float(floor[f] - org[f][2]) if floor is not None else -1e3, held0], outputs=[held]); wp.launch(mark_floating, dim=len(gh), inputs=[s0.particle_q, s0.particle_qd, wp.vec3(*fv), gid, g0, ctl.particle_target_q, hangs, held, length, undo], outputs=[on]); wp.launch(knots, dim=ng, inputs=[on, hangs, bad, dt, heal], outputs=[tie, wait, undo, lost]); wp.launch(lead_back, dim=len(gh), inputs=[s0.particle_q, gid, g0, undo, 1.5 * dt], outputs=[ctl.particle_target_q, model.spring_stiffness])
+                crossed(s0.particle_q, on)
+                if heal and aside and MOVED > 0: wp.launch(new_chance, dim=ng, inputs=[ctl.particle_target_q, before, wp.vec3(*(fv * dt)), MOVED, heal], outputs=[wait])
+                wp.launch(patience, dim=ng, inputs=[on, ctl.particle_target_q, before, dt], outputs=[tired])
+                if heal: wp.launch(mark_folds, dim=sides, inputs=[model.edge_indices, fold, hangs, undo, off], outputs=[on]); wp.copy(held0, held); wp.launch(prop, dim=ng, inputs=[bm2.id, s0.particle_q, hangs, first, above, float(floor[f] - org[f][2]) if floor is not None else -1e3, held0], outputs=[held]); wp.launch(mark_floating, dim=len(gh), inputs=[s0.particle_q, s0.particle_qd, wp.vec3(*fv), gid, g0, ctl.particle_target_q, hangs, held, length, undo], outputs=[on]); wp.launch(knots, dim=ng, inputs=[on, hangs, bad, dt, heal], outputs=[tie, wait, undo, lost]); wp.launch(lead_back, dim=len(gh), inputs=[s0.particle_q, gid, g0, undo, 1.5 * dt], outputs=[ctl.particle_target_q, model.spring_stiffness])
                 wp.launch(pull_apart, dim=len(cross), inputs=[s0.particle_q, model.edge_indices, model.tri_indices, cross, nx, model.particle_mass, pull, tired], outputs=[s0.particle_f, ng])
                 if worn:
                     npoke.zero_(); wp.launch(sleeve_through_skin, dim=sides, inputs=[bm.id, s0.particle_q, model.edge_indices, model.tri_indices, faces, limb, movn], outputs=[poke, npoke]); wp.launch(skin_through_sleeve, dim=len(which), inputs=[sheet.id, s0.particle_q, model.edge_indices, which, model.tri_indices, limb, movn], outputs=[poke, npoke])
@@ -510,8 +648,12 @@ def simulate(job, cloth, clip, tick, redo=None):
             sol.step(s0, s1, ctl, None, dt); s0, s1 = s1, s0
             if redo: guard.step(s0.particle_q, s0.particle_qd, (i + 1) / ns, dt)
             if floor is not None: u = (i + 1) / ns; o0, o1 = curve(org, f - 1, i / ns), curve(org, f - 1, u); wp.launch(ground, dim=len(ids), inputs=[s0.particle_q, s1.particle_q, s0.particle_qd, ids, float(floor[f - 1] * (1 - u) + floor[f] * u - o1[2]), wp.vec3(*(o1 - o0)), wp.vec3(*fv), o["friction"]])
-            wp.launch(push_count, dim=len(ids), inputs=[bm.id, s0.particle_q, ids, PUSH, margin * .6, lost, cn, cd, limb, skin_tri])
-            if cover: move.zero_(); hit.zero_(); wp.launch(skin_in_front, dim=len(c.nt), inputs=[bm.id, s0.particle_q, model.tri_indices, hangs, lost, PUSH, cover, skin_tri, skin_speed, speed, dt, move, hit]); wp.launch(lift, dim=ng, inputs=[move, hit, s0.particle_q])
+            for m, k, j in mine: wp.launch(push_count, dim=len(j), inputs=[m.id, s0.particle_q, j, PUSH, margin * .6, lost, cn, cd, limb, skin2 if k else skin_tri])
+            if cover:
+                move.zero_(); hit.zero_()
+                for m, k, j in cover_faces: wp.launch(skin_in_front, dim=len(j), inputs=[m.id, s0.particle_q, j, hangs, lost, PUSH, cover, skin2 if k else skin_tri, skin_speed, speed, dt, move, hit])
+                wp.launch(lift, dim=ng, inputs=[move, hit, s0.particle_q])
+        if aside and f % 4 == 0: most = max(most, int(near.edge_colliding_edges_count.numpy()[loose_edges].max()))
         x = s0.particle_q.numpy()[:ng]; pushed[f] = cn.numpy()[0] / ns / dyn.sum(); done += ns
         if not np.isfinite(x).all(): raise BakeError("动画 %s 的布料在第 %d 帧模拟发散了。请把质量档位调高，或把布料拉伸硬度调低后重试。" % (clip.name, clip.frames[f]))
         out[f] = x + org[f]; away[f] = (lost.numpy() > 0).sum(); led[f] = (undo.numpy() > 0).sum(); tick(done / total)
@@ -522,4 +664,4 @@ def simulate(job, cloth, clip, tick, redo=None):
     V = c.V; nv = c.node[V]; loc = np.einsum("vji,vj->vi", basis(first_skin)[nv], clip.garm[0][V] - first_skin[nv]); vd = dyn[nv]; g = (redo[0] if redo else clip.garm).copy()
     for f in range(f0 + 1 if redo else 0, F): g[f][V[vd]] = (out[f][nv] + np.einsum("vij,vj->vi", basis(out[f])[nv], loc))[vd]
     a = clip.pre
-    return g, {"seconds": round(sec, 1), "frames": F, "substeps": [int(nsub.min()), int(nsub.max())], "pushed_worst_percent": round(float(pushed[a:].max() * 100), 2), "deepest_push_cm": round(float(cd.numpy()[0] * 100), 2), "lost_points_mean": round(float(away[a:].mean()), 1), "lost_points_max": int(away[a:].max()), "led_back_mean": round(float(led[a:].mean()), 1)}
+    return g, {"seconds": round(sec, 1), "frames": F, "substeps": [int(nsub.min()), int(nsub.max())], "pushed_worst_percent": round(float(pushed[a:].max() * 100), 2), "deepest_push_cm": round(float(cd.numpy()[0] * 100), 2), "lost_points_mean": round(float(away[a:].mean()), 1), "lost_points_max": int(away[a:].max()), "contacts_per_edge_max": most, "contacts_room": room, "led_back_mean": round(float(led[a:].mean()), 1)}
